@@ -22,6 +22,8 @@
  ***************************************************************************/
 
 
+#include <Inventor/SbDPLine.h>
+#include <Inventor/SbDPRotation.h>
 #include <Inventor/SbViewportRegion.h>
 #include <Inventor/SoEventManager.h>
 #include <Inventor/SoPickedPoint.h>
@@ -94,6 +96,19 @@ void NavigationStyleContextMenuReceiver::startEditing()
 
 namespace
 {
+
+// Convert a float32 orientation to its double-precision equivalent.  Coin's
+// SbRotation stores a unit quaternion, which is exact in both precisions, so
+// widening the four components is lossless.  This lets the camera-offset math
+// run in double (needed at 1e9 mm absolute coordinates, where a float32 offset
+// vector has a 64 mm grid) while the camera keeps its native float32
+// orientation.
+SbDPRotation toDoubleRotation(const SbRotation& rotation)
+{
+    float q0, q1, q2, q3;
+    rotation.getValue(q0, q1, q2, q3);
+    return SbDPRotation(double(q0), double(q1), double(q2), double(q3));
+}
 
 bool pickedPathContainsDragger(const SoPickedPoint* pick)
 {
@@ -608,9 +623,15 @@ void NavigationStyle::lookAtPoint(const SbVec2s screenpos)
             vv.scale(1.0 / aspectratio);
         }
 
-        SbLine line;
+        SbDPLine line;
         vv.projectPointToLine(normalizePixelPos(screenpos), line);
-        panningplane.intersect(line, point);
+        // Compute the intersection in double precision (the pan plane and
+        // the projected ray both carry absolute scene coordinates; f32
+        // endpoints/intersections quantize to the float32 ULP at large
+        // coordinates), and narrow only at the f32 API boundary below.
+        SbVec3d pointd;
+        panningplane.intersect(line, pointd);
+        point = SbVec3f(pointd);
     }
 
     lookAtPoint(point);
@@ -619,6 +640,7 @@ void NavigationStyle::lookAtPoint(const SbVec2s screenpos)
 void NavigationStyle::lookAtPoint(const SbVec3f& position)
 {
     translateCamera(position - viewer->getFocalPoint());
+    this->rotationCenterD = SbVec3d(position);
     this->rotationCenter = position;
     this->rotationCenterFound = true;
 }
@@ -647,27 +669,32 @@ std::shared_ptr<NavigationAnimation> NavigationStyle::setCameraOrientation(
 
     animator->stop();
 
-    const SbVec3f focalPoint = viewer->getFocalPoint();
-    SbVec3f translation(0, 0, 0);
+    // Double-precision focal point; the float variant is quantized to the
+    // 64 mm grid at 1e9 mm absolute coordinates and would visibly shift
+    // the camera when used as the reorientation anchor.
+    const SbVec3d focalPoint = viewer->getFocalPointD();
+    SbVec3d translation(0, 0, 0);
 
     if (moveToCenter) {
         SoGetBoundingBoxAction action(viewer->getSoRenderManager()->getViewportRegion());
         action.apply(viewer->getSceneGraph());
         SbBox3f box = action.getBoundingBox();
         if (!box.isEmpty()) {
-            translation = box.getCenter() - focalPoint;
+            translation = SbVec3d(box.getCenter()) - focalPoint;
         }
     }
 
     // Start an animation and return it
     if (isAnimationEnabled()) {
-        return viewer->startAnimation(orientation, focalPoint, translation);
+        return viewer->startAnimation(orientation, SbVec3f(focalPoint), SbVec3f(translation));
     }
 
     // or set the pose directly
 
-    // Distance from rotation center to camera position in camera coordinate system
-    const SbVec3f rotationCenterDistanceCam = camera->focalDistance.getValue() * SbVec3f(0, 0, 1);
+    // Distance from rotation center to camera position in camera coordinate
+    // system. The offset itself is tiny (focalDistance scale), float32 is
+    // plenty; only the absolute anchor above must stay double.
+    const SbVec3f rotationCenterDistanceCam(0, 0, camera->focalDistance.getValue());
 
     // Set to the given orientation
     setCameraOrientationValue(camera, orientation, OrientationChangeSource::Programmatic);
@@ -678,7 +705,7 @@ std::shared_ptr<NavigationAnimation> NavigationStyle::setCameraOrientation(
 
     // Reposition camera so the rotation center stays in the same place
     // Optionally add translation to move to center
-    camera->position = focalPoint + newRotationCenterDistance + translation;
+    camera->position = focalPoint + SbVec3d(newRotationCenterDistance) + translation;
 
     return {};
 }
@@ -699,7 +726,7 @@ std::shared_ptr<NavigationAnimation> NavigationStyle::translateCamera(const SbVe
 
     // or set the pose directly
 
-    camera->position = camera->position.getValue() + translation;
+    camera->position = camera->position.getValue() + SbVec3d(translation);
 
     return {};
 }
@@ -731,7 +758,7 @@ void NavigationStyle::boxZoom(const SbBox2s& box)
         (float)(size[1] - (ymin + ymax) / 2) / (float)std::max((int)(size[1] - 1), 1)
     );
 
-    SbPlane plane = vv.getPlane(cam->focalDistance.getValue());
+    SbDPPlane plane = vv.getPlaneDP(cam->focalDistance.getValue());
     panCamera(cam, vp.getViewportAspectRatio(), plane, SbVec2f(0.5, 0.5), center);
 
     // Set height or height angle of the camera
@@ -753,13 +780,13 @@ void NavigationStyle::scale(float factor)
     SbVec3f initCenter = viewer->getFocalPoint();
 
     // Move the camera to the origin for scaling
-    cam->position = cam->position.getValue() - initCenter;
+    cam->position = cam->position.getValue() - SbVec3d(initCenter);
 
     // Scale the view
     doScale(cam, factor);
 
     // Move the camera back to it's initial position scaled
-    cam->position = cam->position.getValue() + initCenter * factor;
+    cam->position = cam->position.getValue() + SbVec3d(initCenter) * double(factor);
 }
 
 void NavigationStyle::viewAll()
@@ -828,7 +855,17 @@ void NavigationStyle::reorientCamera(
     const OrientationChangeSource source
 )
 {
-    reorientCamera(camera, rotation, viewer->getFocalPoint(), source);
+    reorientCamera(camera, rotation, viewer->getFocalPointD(), source);
+}
+
+void NavigationStyle::reorientCamera(
+    SoCamera* camera,
+    const SbRotation& rotation,
+    const SbVec3f& rotationCenter,
+    const OrientationChangeSource source
+)
+{
+    reorientCamera(camera, rotation, SbVec3d(rotationCenter), source);
 }
 
 /** Rotate the camera by the given amount, then reposition it so the rotation center stays in the
@@ -837,7 +874,7 @@ void NavigationStyle::reorientCamera(
 void NavigationStyle::reorientCamera(
     SoCamera* camera,
     const SbRotation& rotation,
-    const SbVec3f& rotationCenter,
+    const SbVec3d& rotationCenter,
     const OrientationChangeSource source
 )
 {
@@ -851,9 +888,14 @@ void NavigationStyle::reorientCamera(
         return;
     }
 
-    // Distance from rotation center to camera position in camera coordinate system
-    SbVec3f rotationCenterDistanceCam;
-    currentOrientation.inverse().multVec(
+    // The camera-to-rotation-center offset is a small vector (difference of
+    // two ~1e9 absolute coordinates).  Its float32 ULP at 1e9 is 64 mm, which
+    // would displace the camera by ~64 mm/frame and drift the model out of
+    // view, so the offset is kept in double via SbDPRotation.  The camera
+    // orientation itself is a unit quaternion (rotation angles), so carrying
+    // it in double is exact relative to the float32 orientation.
+    SbVec3d rotationCenterDistanceCam;
+    toDoubleRotation(currentOrientation.inverse()).multVec(
         camera->position.getValue() - rotationCenter,
         rotationCenterDistanceCam
     );
@@ -862,8 +904,11 @@ void NavigationStyle::reorientCamera(
     camera->orientation = targetOrientation;
 
     // Distance from rotation center to new camera position in global coordinate system
-    SbVec3f newRotationCenterDistance;
-    camera->orientation.getValue().multVec(rotationCenterDistanceCam, newRotationCenterDistance);
+    SbVec3d newRotationCenterDistance;
+    toDoubleRotation(targetOrientation).multVec(
+        rotationCenterDistanceCam,
+        newRotationCenterDistance
+    );
 
     // Reposition camera so the rotation center stays in the same place
     camera->position = rotationCenter + newRotationCenterDistance;
@@ -884,8 +929,52 @@ void NavigationStyle::reorientCamera(
 #else
         constexpr float orthographicFocalDistance = 1;
 #endif
-        camera->position = viewer->getFocalPoint() - orthographicFocalDistance * direction;
+        // Double-precision focal point: the float variant is quantized to
+        // the 64 mm grid at 1e9 mm absolute coordinates, and snapping the
+        // camera to it laterally shifts the view by up to ~32 mm on the
+        // first rotation frame (visible as a jump).
+        const SbVec3d focalPoint = viewer->getFocalPointD();
+        const SbVec3d oldPosition = camera->position.getValue();
+        camera->position = focalPoint - SbVec3d(direction) * double(orthographicFocalDistance);
         camera->focalDistance = orthographicFocalDistance;
+
+        // The camera jumps along its view axis, so every scene point changes
+        // its depth by the same amount (oldPosition - newPosition) . direction
+        // == (oldPosition - focalPoint) . direction + orthographicFocalDistance.
+        // The near/far planes are camera-relative distances and must be shifted
+        // by that amount, or the scene ends up outside the clipping range and
+        // the geometry is sliced by the near plane. Coin's automatic near/far
+        // update cannot rescue this at large absolute coordinates: it measures
+        // the scene with a float32 bounding box, which collapses there (see
+        // SoRenderManagerP::setClippingPlanes), so it deliberately keeps the
+        // camera's current planes.
+        const double shift =
+            (oldPosition - focalPoint).dot(SbVec3d(direction)) + double(orthographicFocalDistance);
+        if (shift != 0.0) {
+            camera->nearDistance =
+                float(double(camera->nearDistance.getValue()) + shift);
+            camera->farDistance =
+                float(double(camera->farDistance.getValue()) + shift);
+        }
+    }
+
+    // Re-derive near/far from the double-precision scene bounding sphere on
+    // every frame instead of relying on the frozen (fit or once-shifted)
+    // planes.  During a rotation about a pivot that is not the scene center
+    // the model's depth swings by up to 2*|sceneCenter - pivot|, which easily
+    // exceeds the slack the fit left around the scene, so the geometry is
+    // sliced by the near plane or vanishes past the far plane.  Coin's
+    // automatic near/far update is the usual rescue, but at large absolute
+    // coordinates it measures the scene with a float32 bounding box that has
+    // collapsed (nearest <= 0) and therefore keeps the camera's planes, which
+    // is exactly why the mouse-rotation path needs this.
+    if (this->sceneClipRadius <= 0.0) {
+        // Lazily capture the bounds (once per drag or first interactive
+        // rotation) so the per-frame cost stays a single projection.
+        refreshClipDepth();
+    }
+    if (this->sceneClipRadius > 0.0) {
+        applyClipDepth(camera);
     }
 
 #if (COIN_MAJOR_VERSION * 100 + COIN_MINOR_VERSION * 10 + COIN_MICRO_VERSION < 403)
@@ -916,7 +1005,7 @@ void NavigationStyle::reorientCamera(
 void NavigationStyle::panCamera(
     SoCamera* cam,
     float aspectratio,
-    const SbPlane& panplane,
+    const SbDPPlane& panplane,
     const SbVec2f& currpos,
     const SbVec2f& prevpos
 )
@@ -937,12 +1026,16 @@ void NavigationStyle::panCamera(
         vv.scale(1.0 / aspectratio);
     }
 
-    SbLine line;
+    // Unproject and intersect in double precision: the pan plane sits at
+    // absolute scene coordinates, so f32 ray endpoints/intersections
+    // quantize to the float32 ULP there (64mm at 1e9mm) and the camera
+    // would jump by one ULP per mouse step.
+    SbDPLine line;
     vv.projectPointToLine(currpos, line);
-    SbVec3f current_planept;
+    SbVec3d current_planept;
     panplane.intersect(line, current_planept);
     vv.projectPointToLine(prevpos, line);
-    SbVec3f old_planept;
+    SbVec3d old_planept;
     panplane.intersect(line, old_planept);
 
     // Reposition camera according to the vector difference between the
@@ -960,7 +1053,7 @@ void NavigationStyle::setupPanningPlane(const SoCamera* camera)
     // coordinates should stay the same during the whole pan
     // operation, so we should calculate this value here.
     if (!camera) {  // can happen for empty scenegraph
-        this->panningplane = SbPlane(SbVec3f(0, 0, 1), 0);
+        this->panningplane = SbDPPlane(SbVec3d(0, 0, 1), 0.0);
     }
     else {
         const SbViewportRegion& vp = viewer->getViewportRegion();
@@ -972,7 +1065,10 @@ void NavigationStyle::setupPanningPlane(const SoCamera* camera)
             vv.scale(1.0 / aspectratio);
         }
 
-        this->panningplane = vv.getPlane(camera->focalDistance.getValue());
+        // Keep the plane in double precision: its offset (~dot(normal,
+        // point)) carries the absolute scene coordinates and would be
+        // quantized to the float32 ULP by getPlane().
+        this->panningplane = vv.getPlaneDP(camera->focalDistance.getValue());
     }
 }
 
@@ -1029,8 +1125,8 @@ void NavigationStyle::zoom(SoCamera* cam, float diffvalue)
         SbVec3f direction;
         cam->orientation.getValue().multVec(SbVec3f(0, 0, -1), direction);
 
-        const SbVec3f oldpos = cam->position.getValue();
-        const SbVec3f newpos = oldpos + (newfocaldist - oldfocaldist) * -direction;
+        const SbVec3d oldpos = cam->position.getValue();
+        const SbVec3d newpos = oldpos + SbVec3d(-direction) * double(newfocaldist - oldfocaldist);
 
         // This catches a rather common user interface "buglet": if the
         // user zooms the camera out to a distance from origo larger than
@@ -1046,7 +1142,7 @@ void NavigationStyle::zoom(SoCamera* cam, float diffvalue)
         // should also check distorigo with isinf() and isnan() (or
         // inversely; isinfite()), but those only became standardized with
         // C99.)
-        const float distorigo = newpos.length();
+        const float distorigo = float(newpos.length());
         // sqrt(FLT_MAX) == ~ 1e+19, which should be both safe for further
         // calculations and ok for the end-user and app-programmer.
         float maxDistance = std::sqrt(std::numeric_limits<float>::max());
@@ -1056,6 +1152,40 @@ void NavigationStyle::zoom(SoCamera* cam, float diffvalue)
         else {
             cam->position = newpos;
             cam->focalDistance = newfocaldist;
+
+            // The camera moves along its view axis by
+            // (newfocaldist - oldfocaldist); the camera-relative near/far
+            // distances change by the same amount. Coin's automatic near/far
+            // update normally re-measures the scene each frame, but it is
+            // disabled where its float32 bounding box collapses (large
+            // absolute coordinates), so without this the scene leaves the
+            // clipping range while zooming and gets sliced by the near plane.
+            // The far plane is shifted with the camera and never clamped, so
+            // zooming back out recovers it exactly; the perspective near
+            // plane is recomputed symmetrically around the focal point from
+            // the far plane (fits keep it symmetric), so the positive-near
+            // clamp below cannot leak into the next zoom step.
+            const double shift = double(newfocaldist) - double(oldfocaldist);
+            if (shift != 0.0) {
+                const float newfar =
+                    float(double(cam->farDistance.getValue()) + shift);
+                float newnear;
+                if (cam->isOfType(SoPerspectiveCamera::getClassTypeId())) {
+                    newnear = float(2.0 * double(newfocaldist) - double(newfar));
+                    if (newnear < newfar * 1.0e-4f) {
+                        // A perspective camera must keep a strictly positive near
+                        // plane inside the frustum; mirror Coin's auto-clipping
+                        // floor when the recomputed value would be zero or less.
+                        newnear = std::max(newfar * 1.0e-4f, 1.0e-5f);
+                    }
+                }
+                else {
+                    newnear =
+                        float(double(cam->nearDistance.getValue()) + shift);
+                }
+                cam->nearDistance = newnear;
+                cam->farDistance = newfar;
+            }
         }
     }
 
@@ -1121,7 +1251,7 @@ void NavigationStyle::doZoom(SoCamera* camera, float logfactor, const SbVec2f& p
         const SbViewportRegion& vp = viewer->getSoRenderManager()->getViewportRegion();
         float ratio = vp.getViewportAspectRatio();
         SbViewVolume vv = camera->getViewVolume(vp.getViewportAspectRatio());
-        SbPlane panplane = vv.getPlane(camera->focalDistance.getValue());
+        SbDPPlane panplane = vv.getPlaneDP(camera->focalDistance.getValue());
         panCamera(viewer->getSoRenderManager()->getCamera(), ratio, panplane, SbVec2f(0.5, 0.5), pos);
     }
 
@@ -1131,7 +1261,7 @@ void NavigationStyle::doZoom(SoCamera* camera, float logfactor, const SbVec2f& p
         const SbViewportRegion& vp = viewer->getSoRenderManager()->getViewportRegion();
         float ratio = vp.getViewportAspectRatio();
         SbViewVolume vv = camera->getViewVolume(vp.getViewportAspectRatio());
-        SbPlane panplane = vv.getPlane(camera->focalDistance.getValue());
+        SbDPPlane panplane = vv.getPlaneDP(camera->focalDistance.getValue());
         panCamera(viewer->getSoRenderManager()->getCamera(), ratio, panplane, pos, SbVec2f(0.5, 0.5));
 
         // Change the position of the rotation center indicator after zooming at cursor
@@ -1168,7 +1298,7 @@ void NavigationStyle::doRotate(SoCamera* camera, float angle, const SbVec2f& pos
         const SbViewportRegion& vp = viewer->getSoRenderManager()->getViewportRegion();
         float ratio = vp.getViewportAspectRatio();
         SbViewVolume vv = camera->getViewVolume(vp.getViewportAspectRatio());
-        SbPlane panplane = vv.getPlane(camera->focalDistance.getValue());
+        SbDPPlane panplane = vv.getPlaneDP(camera->focalDistance.getValue());
         panCamera(viewer->getSoRenderManager()->getCamera(), ratio, panplane, SbVec2f(0.5, 0.5), pos);
     }
 
@@ -1184,7 +1314,7 @@ void NavigationStyle::doRotate(SoCamera* camera, float angle, const SbVec2f& pos
         const SbViewportRegion& vp = viewer->getSoRenderManager()->getViewportRegion();
         float ratio = vp.getViewportAspectRatio();
         SbViewVolume vv = camera->getViewVolume(vp.getViewportAspectRatio());
-        SbPlane panplane = vv.getPlane(camera->focalDistance.getValue());
+        SbDPPlane panplane = vv.getPlaneDP(camera->focalDistance.getValue());
         panCamera(viewer->getSoRenderManager()->getCamera(), ratio, panplane, pos, SbVec2f(0.5, 0.5));
     }
 }
@@ -1202,7 +1332,13 @@ std::optional<SbVec2s>& NavigationStyle::getRightClickPosition()
 
 void NavigationStyle::setRotationCenter(const SbVec3f& cnt)
 {
-    this->rotationCenter = cnt;
+    setRotationCenter(SbVec3d(cnt));
+}
+
+void NavigationStyle::setRotationCenter(const SbVec3d& cnt)
+{
+    this->rotationCenterD = cnt;
+    this->rotationCenter = SbVec3f(cnt);
     this->rotationCenterFound = true;
 
     const auto camera = getCamera();
@@ -1211,12 +1347,12 @@ void NavigationStyle::setRotationCenter(const SbVec3f& cnt)
         camera->orientation.getValue().multVec(SbVec3f(0, 0, -1), direction);
 
         // Calculate distance from camera to rotation center
-        const auto rotationCenterDistance = rotationCenter - camera->position.getValue();
-        const auto rotationCenterDepth = rotationCenterDistance.dot(direction);
+        const auto rotationCenterDistance = cnt - camera->position.getValue();
+        const auto rotationCenterDepth = rotationCenterDistance.dot(SbVec3d(direction));
 
         // Set focal distance to match rotation center depth so we can zoom at the new rotation
         // center with a perspective camera
-        camera->focalDistance.setValue(rotationCenterDepth);
+        camera->focalDistance.setValue(float(rotationCenterDepth));
     }
 }
 
@@ -1300,7 +1436,7 @@ void NavigationStyle::spinInternal(const SbVec2f& pointerpos, const SbVec2f& las
     r.invert();
 
     if (this->rotationCenterMode && this->rotationCenterFound) {
-        this->reorientCamera(viewer->getSoRenderManager()->getCamera(), r, rotationCenter);
+        this->reorientCamera(viewer->getSoRenderManager()->getCamera(), r, rotationCenterD);
     }
     else {
         this->reorientCamera(viewer->getSoRenderManager()->getCamera(), r);
@@ -1364,15 +1500,31 @@ void NavigationStyle::beginOrbitDrag(const OrbitDragOptions& options)
     stopAnimating();
 
     OrbitDragState state;
-    state.center = viewer->getFocalPoint();
+    state.center = viewer->getFocalPointD();
     state.sensitivity = std::max(0.0F, options.sensitivity);
 
-    SbSphere sceneSphere;
+    // Prefer the double-precision object bounds: the float32 coin action
+    // collapses at large absolute coordinates and a float32 center would
+    // quantize the orbit anchor (visible first-frame jump at 1e9 mm).
+    const double minDistanceFactor = std::max(0.0, double(options.minDistanceFactor));
+    const double clippingRadiusFactor = std::max(0.0, double(options.clippingRadiusFactor));
+    Base::BoundBox3d objectBox;
     if (options.centerMode == OrbitDragOptions::CenterMode::SceneBoundingSphere
-        && getObjectBoundingSphere(sceneSphere)) {
-        state.center = sceneSphere.getCenter();
-        state.minDistance = std::max(0.0F, options.minDistanceFactor) * sceneSphere.getRadius();
-        state.clippingRadius = std::max(0.0F, options.clippingRadiusFactor) * sceneSphere.getRadius();
+        && viewer->getObjectBoundBox(objectBox) && objectBox.IsValid()) {
+        const double radius =
+            0.5 * (objectBox.GetMaximum() - objectBox.GetMinimum()).Length();
+        const Base::Vector3d center = objectBox.GetCenter();
+        state.center = SbVec3d(center.x, center.y, center.z);
+        state.minDistance = minDistanceFactor * radius;
+        state.clippingRadius = clippingRadiusFactor * radius;
+    }
+    else if (options.centerMode == OrbitDragOptions::CenterMode::SceneBoundingSphere) {
+        SbSphere sceneSphere;
+        if (getObjectBoundingSphere(sceneSphere)) {
+            state.center = SbVec3d(sceneSphere.getCenter());
+            state.minDistance = minDistanceFactor * double(sceneSphere.getRadius());
+            state.clippingRadius = clippingRadiusFactor * double(sceneSphere.getRadius());
+        }
     }
 
     orbitDrag = state;
@@ -1425,7 +1577,7 @@ void NavigationStyle::spinSimplifiedInternal(SbVec2f curpos, SbVec2f prevpos)
     spinSimplifiedInternal(curpos, prevpos, nullptr);
 }
 
-void NavigationStyle::spinSimplifiedInternal(SbVec2f curpos, SbVec2f prevpos, const SbVec3f* center)
+void NavigationStyle::spinSimplifiedInternal(SbVec2f curpos, SbVec2f prevpos, const SbVec3d* center)
 {
     // 0000333: Turntable camera rotation
     SbMatrix mat;
@@ -1449,7 +1601,7 @@ void NavigationStyle::spinSimplifiedInternal(SbVec2f curpos, SbVec2f prevpos, co
         this->reorientCamera(viewer->getSoRenderManager()->getCamera(), r, *center);
     }
     else if (this->rotationCenterMode && this->rotationCenterFound) {
-        this->reorientCamera(viewer->getSoRenderManager()->getCamera(), r, rotationCenter);
+        this->reorientCamera(viewer->getSoRenderManager()->getCamera(), r, rotationCenterD);
     }
     else {
         this->reorientCamera(viewer->getSoRenderManager()->getCamera(), r);
@@ -1460,6 +1612,22 @@ bool NavigationStyle::getObjectBoundingSphere(SbSphere& sphere) const
 {
     if (!viewer->objectGroup) {
         return false;
+    }
+
+    // Measure the physical object group in double precision: the float32
+    // coin action collapses geometry smaller than the float32 ULP of the
+    // absolute coordinates (64 mm at 1e9 mm), which used to hand the
+    // orbit constraints a zero-radius sphere.
+    Base::BoundBox3d box;
+    if (viewer->getObjectBoundBox(box) && box.IsValid()) {
+        const Base::Vector3d center = box.GetCenter();
+        const double radius =
+            0.5 * (box.GetMaximum() - box.GetMinimum()).Length();
+        sphere.setValue(SbVec3f(static_cast<float>(center.x),
+                                static_cast<float>(center.y),
+                                static_cast<float>(center.z)),
+                        static_cast<float>(radius));
+        return true;
     }
 
     // Get the bounding sphere of the physical object group.
@@ -1495,30 +1663,156 @@ void NavigationStyle::applyOrbitDragCameraConstraints(const OrbitDragState& stat
     SbVec3f direction;
     camera->orientation.getValue().multVec(SbVec3f(0, 0, -1), direction);
 
-    SbVec3f cameraPosition = camera->position.getValue();
-    float centerDepth = (state.center - cameraPosition).dot(direction);
-    if (state.minDistance > 0.0F && centerDepth < state.minDistance) {
-        cameraPosition -= (state.minDistance - centerDepth) * direction;
+    SbVec3d cameraPosition = camera->position.getValue();
+    double centerDepth = (state.center - cameraPosition).dot(SbVec3d(direction));
+    if (state.minDistance > 0.0 && centerDepth < state.minDistance) {
+        cameraPosition -= SbVec3d(direction) * (state.minDistance - centerDepth);
         camera->position = cameraPosition;
         centerDepth = state.minDistance;
     }
 
-    if (centerDepth > 0.0F) {
-        camera->focalDistance = centerDepth;
+    if (centerDepth > 0.0) {
+        camera->focalDistance = float(centerDepth);
     }
 
-    if (state.clippingRadius <= 0.0F || centerDepth <= 0.0F) {
+    if (state.clippingRadius <= 0.0 || centerDepth <= 0.0) {
         return;
     }
 
-    const float minNearDistance = camera->isOfType(SoPerspectiveCamera::getClassTypeId())
-        ? std::max(state.clippingRadius * 1.0e-4F, 1.0e-5F)
-        : 0.0F;
-    const float minClipSpan = std::max(state.clippingRadius * 1.0e-3F, 1.0e-4F);
-    const float nearDistance = std::max(minNearDistance, centerDepth - state.clippingRadius);
-    const float farDistance = std::max(centerDepth + state.clippingRadius, nearDistance + minClipSpan);
-    camera->nearDistance = nearDistance;
-    camera->farDistance = farDistance;
+    const double minNearDistance = camera->isOfType(SoPerspectiveCamera::getClassTypeId())
+        ? std::max(state.clippingRadius * 1.0e-4, 1.0e-5)
+        : 0.0;
+    const double minClipSpan = std::max(state.clippingRadius * 1.0e-3, 1.0e-4);
+    const double nearDistance = std::max(minNearDistance, centerDepth - state.clippingRadius);
+    const double farDistance =
+        std::max(centerDepth + state.clippingRadius, nearDistance + minClipSpan);
+    camera->nearDistance = float(nearDistance);
+    camera->farDistance = float(farDistance);
+}
+
+/** Re-measure the scene bounds and refresh the camera's near/far planes.
+ *
+ * The rotation path already does this per frame (see reorientCamera()).  This
+ * entry point lets an external scene change -- typically a primitive whose
+ * dimensions were edited -- update the planes as well, without waiting for the
+ * user to rotate the view.  \a expandOnly keeps the current range and only
+ * widens it, so the automatic refresh can never clip content that is already
+ * visible.
+ */
+void NavigationStyle::updateClippingPlanes(SoCamera* camera, bool expandOnly)
+{
+    refreshClipDepth();
+    if (this->sceneClipRadius > 0.0) {
+        applyClipDepth(camera, expandOnly);
+    }
+}
+
+/** Measure the scene's double-precision bounding sphere.
+ *
+ * The near/far update in reorientCamera() needs the real scene extent, which
+ * the float32 Coin actions cannot provide at large absolute coordinates (64 mm
+ * grid at 1e9 mm).  Use the same double path the NaviCube orbit already uses.
+ */
+void NavigationStyle::refreshClipDepth()
+{
+    this->sceneClipCenter = SbVec3d();
+    this->sceneClipRadius = 0.0;
+    if (!this->viewer) {
+        return;
+    }
+
+    Base::BoundBox3d objectBox;
+    if (this->viewer->getObjectBoundBox(objectBox) && objectBox.IsValid()) {
+        const Base::Vector3d center = objectBox.GetCenter();
+        this->sceneClipCenter = SbVec3d(center.x, center.y, center.z);
+        this->sceneClipRadius = 0.5 * (objectBox.GetMaximum() - objectBox.GetMinimum()).Length();
+        return;
+    }
+
+    // Fallback: the float32 sphere.  Useless at large coordinates, but the
+    // caller keeps the frozen planes when the radius is not usable.
+    SbSphere sceneSphere;
+    if (getObjectBoundingSphere(sceneSphere)) {
+        this->sceneClipCenter = SbVec3d(sceneSphere.getCenter());
+        this->sceneClipRadius = double(sceneSphere.getRadius());
+    }
+}
+
+/** Set the camera's near/far planes to the scene bounding sphere, evaluated in
+ * double precision at the current camera depth.
+ *
+ * This mirrors applyOrbitDragCameraConstraints() (which the NaviCube drag uses
+ * per frame) but is driven from the cached sceneClip* members.  It is the
+ * rescue path that Coin's automatic near/far update cannot provide at large
+ * coordinates.
+ */
+void NavigationStyle::applyClipDepth(SoCamera* camera, bool expandOnly) const
+{
+    if (!camera || this->sceneClipRadius <= 0.0) {
+        return;
+    }
+
+    SbVec3f direction;
+    camera->orientation.getValue().multVec(SbVec3f(0, 0, -1), direction);
+
+    const SbVec3d cameraPosition = camera->position.getValue();
+    const double centerDepth = (this->sceneClipCenter - cameraPosition).dot(SbVec3d(direction));
+
+    const bool isPerspective = camera->isOfType(SoPerspectiveCamera::getClassTypeId());
+    if (isPerspective && centerDepth <= 0.0) {
+        // A perspective camera behind the scene center cannot frame it with a
+        // positive near plane; keep the current planes instead of writing
+        // unusable values.
+        return;
+    }
+
+    // An orthographic camera is repositioned one millimetre in front of the
+    // focal point by reorientCamera(), so the scene extends behind the camera
+    // plane and centerDepth - sceneClipRadius is negative.  A negative near
+    // plane is the normal state for orthographic cameras in FreeCAD (fitToBox
+    // and the fit-margin code in View3DInventorViewer both produce one), and
+    // the orthographic projection renders it correctly; clamping it to zero
+    // here would slice away everything behind the camera plane -- roughly the
+    // near half of the scene.  A perspective near plane must stay strictly
+    // positive, so only that side is floored.
+    double nearDistance = centerDepth - this->sceneClipRadius;
+    const double minClipSpan = std::max(this->sceneClipRadius * 1.0e-3, 1.0e-4);
+    double farDistance =
+        std::max(centerDepth + this->sceneClipRadius, nearDistance + minClipSpan);
+
+    if (expandOnly) {
+        // This path is driven by a scene change, not by a rotation.  The
+        // bounding sphere may not cover everything that is currently visible
+        // (for example a second object far away from the edited one), so only
+        // ever widen the existing range.  Rotation keeps using the exact
+        // range below because it re-centres the measurement around the pivot.
+        const double currentNear = camera->nearDistance.getValue();
+        const double currentFar = camera->farDistance.getValue();
+        if (std::isfinite(currentNear) && std::isfinite(currentFar)
+            && currentFar > currentNear) {
+            nearDistance = std::min(nearDistance, currentNear);
+            farDistance = std::max(farDistance, currentFar);
+        }
+    }
+
+    // The merge above may have lowered the near plane below the perspective
+    // floor, so apply the clamp afterwards.
+    if (isPerspective) {
+        nearDistance =
+            std::max(nearDistance, std::max(this->sceneClipRadius * 1.0e-4, 1.0e-5));
+    }
+    farDistance = std::max(farDistance, nearDistance + minClipSpan);
+
+    // Compare against the stored float values so an unchanged range does not
+    // schedule another redraw on every automatic refresh.
+    const float newNear = float(nearDistance);
+    const float newFar = float(farDistance);
+    if (camera->nearDistance.getValue() != newNear) {
+        camera->nearDistance = newNear;
+    }
+    if (camera->farDistance.getValue() != newFar) {
+        camera->farDistance = newFar;
+    }
 }
 
 SbBool NavigationStyle::doSpin()
@@ -1553,15 +1847,61 @@ SbBool NavigationStyle::doSpin()
     return false;
 }
 
+namespace
+{
+// A float32 carries 24 bits of mantissa, so beyond 2^24 mm the float32 grid is
+// wider than a millimetre and a point handed out by Coin's float32 picking has
+// lost more than that from its true position.  Such a point cannot serve as an
+// orbit anchor: the camera is repositioned around it every frame and the model
+// drifts by the same amount.
+inline bool isExactInFloat32(const SbVec3f& point)
+{
+    constexpr float limit = 1.6777216e7F;  // 2^24
+    return std::fabs(point[0]) < limit && std::fabs(point[1]) < limit
+        && std::fabs(point[2]) < limit;
+}
+}  // namespace
+
 void NavigationStyle::saveCursorPosition(const SoEvent* const ev)
 {
     this->globalPos.setValue(QCursor::pos().x(), QCursor::pos().y());
     this->localPos = ev->getPosition();
     rotationCenterIsScenePointAtCursor = false;
 
+    // Re-measure the scene bounds once per drag start.  The scene may have
+    // changed since the last drag (objects added, removed or transformed), and
+    // the per-frame near/far update in reorientCamera() relies on these bounds
+    // being current.
+    refreshClipDepth();
+
     // mode is WindowCenter
     if (!this->rotationCenterMode) {
-        setRotationCenter(viewer->getFocalPoint());
+        setRotationCenter(viewer->getFocalPointD());
+    }
+
+    // The intersection with the focal plane is evaluated relative to the camera
+    // position in double precision, so unlike a float32 scene point it stays
+    // exact at any absolute coordinate.  Evaluate it up front: it doubles as
+    // the fallback anchor when the scene point below is float32-lossy.
+    SbVec3d focalPlanePoint;
+    bool haveFocalPlanePoint = false;
+    if (this->rotationCenterMode
+        & (NavigationStyle::RotationCenterMode::FocalPointAtCursor
+           | NavigationStyle::RotationCenterMode::ScenePointAtCursor)) {
+        const SbViewportRegion& vp = viewer->getSoRenderManager()->getViewportRegion();
+        float ratio = vp.getViewportAspectRatio();
+
+        SoCamera* cam = viewer->getSoRenderManager()->getCamera();
+        if (!cam) {  // no camera
+            return;
+        }
+        SbViewVolume vv = cam->getViewVolume(ratio);
+
+        SbDPLine line;
+        SbVec2f currpos = ev->getNormalizedPosition(vp);
+        vv.projectPointToLine(currpos, line);
+        SbDPPlane panplane = vv.getPlaneDP(cam->focalDistance.getValue());
+        haveFocalPlanePoint = panplane.intersect(line, focalPlanePoint);
     }
 
     // Option to get point on model (slow) or always on focal plane (fast)
@@ -1575,7 +1915,16 @@ void NavigationStyle::saveCursorPosition(const SoEvent* const ev)
 
         SoPickedPoint* picked = rpaction.getPickedPoint();
         if (picked) {
-            setRotationCenter(picked->getPoint());
+            const SbVec3f point = picked->getPoint();
+            // Coin picks in float32 all the way down, so at large coordinates
+            // the scene point is quantized.  Fall back to the exact focal plane
+            // point of the same event, which is still under the cursor.
+            if (isExactInFloat32(point) || !haveFocalPlanePoint) {
+                setRotationCenter(SbVec3d(point));
+            }
+            else {
+                setRotationCenter(focalPlanePoint);
+            }
             rotationCenterIsScenePointAtCursor = true;
             return;
         }
@@ -1583,24 +1932,10 @@ void NavigationStyle::saveCursorPosition(const SoEvent* const ev)
 
     // mode is FocalPointAtCursor or a ScenePointAtCursor failed
     if (this->rotationCenterMode & NavigationStyle::RotationCenterMode::FocalPointAtCursor) {
-        // get the intersection point of the ray and the focal plane
-        const SbViewportRegion& vp = viewer->getSoRenderManager()->getViewportRegion();
-        float ratio = vp.getViewportAspectRatio();
-
-        SoCamera* cam = viewer->getSoRenderManager()->getCamera();
-        if (!cam) {  // no camera
+        if (!haveFocalPlanePoint) {
             return;
         }
-        SbViewVolume vv = cam->getViewVolume(ratio);
-
-        SbLine line;
-        SbVec2f currpos = ev->getNormalizedPosition(vp);
-        vv.projectPointToLine(currpos, line);
-        SbVec3f current_planept;
-        SbPlane panplane = vv.getPlane(cam->focalDistance.getValue());
-        panplane.intersect(line, current_planept);
-
-        setRotationCenter(current_planept);
+        setRotationCenter(focalPlanePoint);
     }
 
     // mode is BoundingBoxCenter or a ScenePointAtCursor failed
@@ -1613,12 +1948,21 @@ void NavigationStyle::saveCursorPosition(const SoEvent* const ev)
             return;
         }
 
+        // The float32 bounding sphere center quantizes the same way a picked
+        // point does, so take the anchor from the double precision bounds.
         SbVec3f boundingBoxCenter;
-        if (!getObjectBoundingBoxCenter(boundingBoxCenter)) {
+        Base::BoundBox3d objectBox;
+        if (viewer->getObjectBoundBox(objectBox) && objectBox.IsValid()) {
+            const Base::Vector3d center = objectBox.GetCenter();
+            boundingBoxCenter = SbVec3f(center.x, center.y, center.z);
+            setRotationCenter(SbVec3d(center.x, center.y, center.z));
+        }
+        else if (getObjectBoundingBoxCenter(boundingBoxCenter)) {
+            setRotationCenter(SbVec3d(boundingBoxCenter));
+        }
+        else {
             return;
         }
-
-        setRotationCenter(boundingBoxCenter);
 
         // To drag around the center point of the bbox we have to determine
         // its projection on the screen because this information is used in
@@ -1811,6 +2155,11 @@ void NavigationStyle::startAnimating(const std::shared_ptr<NavigationAnimation>&
 void NavigationStyle::stopAnimating() const
 {
     animator->stop();
+}
+
+void NavigationStyle::finishAnimating() const
+{
+    animator->finish();
 }
 
 void NavigationStyle::setSensitivity(float val)
@@ -2399,20 +2748,40 @@ SbBool NavigationStyle::processMotionEvent(const SoMotion3Event* const ev)
 
     SbVec3f dir = ev->getTranslation();
 
-    if (camera->getTypeId().isDerivedFrom(SoOrthographicCamera::getClassTypeId())) {
-        auto oCam = static_cast<SoOrthographicCamera*>(camera);
-        oCam->scaleHeight(1.0 + (dir[2] * 0.0001));
-        dir[2] = 0.0;  // don't move the cam for z translation.
+    // SpaceMouse push/pull: one factor drives both the orthographic height and the
+    // perspective dolly below, so the two camera types zoom alike.
+    const float zoom = dir[2] * 0.0001F;
+    dir[2] = 0.0;  // don't move the cam for z translation.
+    float zoomFactor = 1.0F + zoom;
+    if (zoomFactor < 0.1F) {
+        zoomFactor = 0.1F;
     }
 
-    // Use the active navigation rotation center mode for SpaceMouse rotations
-    SbVec3f motionRotationCenter;
+    if (camera->getTypeId().isDerivedFrom(SoOrthographicCamera::getClassTypeId())) {
+        auto oCam = static_cast<SoOrthographicCamera*>(camera);
+        oCam->scaleHeight(zoomFactor);
+    }
+
+    // Use the active navigation rotation center mode for SpaceMouse rotations.
+    // Double precision: the same float32 quantization that displaces the
+    // camera by 64 mm every frame at 1e9 mm applies here.
+    SbVec3d motionRotationCenter;
     bool useMotionRotationCenter = false;
     if (this->rotationCenterMode & NavigationStyle::RotationCenterMode::BoundingBoxCenter) {
-        useMotionRotationCenter = getObjectBoundingBoxCenter(motionRotationCenter);
+        Base::BoundBox3d objectBox;
+        if (viewer->getObjectBoundBox(objectBox) && objectBox.IsValid()) {
+            const Base::Vector3d boxCenter = objectBox.GetCenter();
+            motionRotationCenter = SbVec3d(boxCenter.x, boxCenter.y, boxCenter.z);
+            useMotionRotationCenter = true;
+        }
+        else {
+            SbVec3f boundingBoxCenter;
+            useMotionRotationCenter = getObjectBoundingBoxCenter(boundingBoxCenter);
+            motionRotationCenter = SbVec3d(boundingBoxCenter);
+        }
     }
     else if (this->rotationCenterMode && this->rotationCenterFound) {
-        motionRotationCenter = this->rotationCenter;
+        motionRotationCenter = this->rotationCenterD;
         useMotionRotationCenter = true;
     }
 
@@ -2426,28 +2795,49 @@ SbBool NavigationStyle::processMotionEvent(const SoMotion3Event* const ev)
     }
     SbVec3f newPosition, newDirection;
     if (useMotionRotationCenter) {
-        // Reposition the camera so the rotation center stays in the same place
-        SbVec3f rotationCenterDistanceCam;
-        currentRotation.inverse().multVec(
+        // Reposition the camera so the rotation center stays in the same place.
+        // The difference of two ~1e9 absolute coordinates is a small vector, so
+        // it is exact in double but not in float32 (64 mm grid at 1e9 mm).
+        SbVec3d rotationCenterDistanceCam;
+        toDoubleRotation(currentRotation.inverse()).multVec(
             camera->position.getValue() - motionRotationCenter,
             rotationCenterDistanceCam
         );
 
-        SbVec3f newRotationCenterDistance;
-        newRotation.multVec(rotationCenterDistanceCam, newRotationCenterDistance);
-        newPosition = motionRotationCenter + newRotationCenterDistance;
+        SbVec3d newRotationCenterDistance;
+        toDoubleRotation(newRotation).multVec(
+            rotationCenterDistanceCam,
+            newRotationCenterDistance
+        );
+        newPosition = SbVec3f(motionRotationCenter + newRotationCenterDistance);
     }
     else {
         newRotation.multVec(SbVec3f(0.0, 0.0, -1.0), newDirection);
         newPosition = center - (newDirection * camera->focalDistance.getValue());
     }
 
+    if (camera->getTypeId().isDerivedFrom(SoPerspectiveCamera::getClassTypeId())) {
+        const SbVec3d zoomPivot =
+            useMotionRotationCenter ? motionRotationCenter : SbVec3d(center);
+        newPosition = SbVec3f(zoomPivot + (SbVec3d(newPosition) - zoomPivot) * zoomFactor);
+        camera->focalDistance.setValue(camera->focalDistance.getValue() * zoomFactor);
+    }
+
     newRotation.multVec(dir, dir);
     SbVec3f finalPosition = newPosition + (dir * translationFactor);
 
+    // Keep the near/far range in sync with the double-precision scene bounds:
+    // repositioning/zooming the camera moves every scene point's depth, which
+    // the frozen planes cannot track at large coordinates (see reorientCamera).
+    if (this->sceneClipRadius <= 0.0) {
+        refreshClipDepth();
+    }
     camera->enableNotify(false);
     setCameraOrientationValue(camera, newRotation, OrientationChangeSource::Interactive);
-    camera->position = finalPosition;
+    camera->position = SbVec3d(finalPosition);
+    if (this->sceneClipRadius > 0.0) {
+        applyClipDepth(camera);
+    }
     camera->enableNotify(true);
     camera->touch();
 

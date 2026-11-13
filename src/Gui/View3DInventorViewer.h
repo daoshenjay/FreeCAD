@@ -35,6 +35,8 @@
 
 #include <Inventor/SbRotation.h>
 #include <Inventor/SbTime.h>
+#include <Inventor/SbVec3d.h>
+#include <Inventor/SbBox3d.h>
 #include <Inventor/nodes/SoEnvironment.h>
 #include <Inventor/nodes/SoEventCallback.h>
 #include <Inventor/nodes/SoRotation.h>
@@ -229,6 +231,7 @@ public:
     ) const;
     void startSpinningAnimation(const SbVec3f& axis, float velocity);
     void stopAnimating();
+    void finishAnimating();
 
     void setPopupMenuEnabled(bool on);
     bool isPopupMenuEnabled() const;
@@ -426,20 +429,23 @@ public:
     /** Returns the orientation of the camera. */
     SbRotation getCameraOrientation() const;
 
-    /** Returns the 3d point on the focal plane to the given 2d point. */
-    SbVec3f getPointOnFocalPlane(const SbVec2s&) const;
+    /** Returns the 3d point on the focal plane to the given 2d point.
+     * Computed in double precision to avoid float32 ULP quantization far from the origin.
+     */
+    SbVec3d getPointOnFocalPlane(const SbVec2s&) const;
 
     /** Returns the 3d point on a line to the given 2d point. */
-    SbVec3f getPointOnLine(const SbVec2s&, const SbVec3f& axisCenter, const SbVec3f& axis) const;
+    SbVec3d getPointOnLine(const SbVec2s&, const SbVec3d& axisCenter, const SbVec3d& axis) const;
 
     /** Returns the 3d point on the XY plane of a placement to the given 2d point. */
-    SbVec3f getPointOnXYPlaneOfPlacement(const SbVec2s&, const Base::Placement&) const;
+    SbVec3d getPointOnXYPlaneOfPlacement(const SbVec2s&, const Base::Placement&) const;
 
     /** Returns the bounding box on the XY plane of a placement to the given 2d point. */
     Base::BoundBox2d getViewportOnXYPlaneOfPlacement(Base::Placement plc) const;
 
     /** Returns the 2d coordinates on the viewport to the given 3d point. */
     SbVec2s getPointOnViewport(const SbVec3f&) const;
+    SbVec2s getPointOnViewport(const SbVec3d&) const;
 
     /** Converts Inventor coordinates into Qt coordinates.
      * The conversion takes the device pixel ratio into account.
@@ -469,13 +475,13 @@ public:
     bool hasClippingPlane() const;
 
     /** Project the given normalized 2d point onto the near plane */
-    SbVec3f projectOnNearPlane(const SbVec2f&) const;
+    SbVec3d projectOnNearPlane(const SbVec2f&) const;
 
     /** Project the given normalized 2d point onto the far plane */
-    SbVec3f projectOnFarPlane(const SbVec2f&) const;
+    SbVec3d projectOnFarPlane(const SbVec2f&) const;
 
     /** Project the given 2d point to a line */
-    void projectPointToLine(const SbVec2s&, SbVec3f& pt1, SbVec3f& pt2) const;
+    void projectPointToLine(const SbVec2s&, SbVec3d& pt1, SbVec3d& pt2) const;
 
     /** Get the normalized position of the 2d point. */
     SbVec2f getNormalizedPosition(const SbVec2s&) const;
@@ -528,6 +534,7 @@ public:
     void viewAll() override;
     void viewAll(float factor);
     void viewBoundBox(const SbBox3f& box);
+    void viewBoundBox(const SbBox3d& box);
 
     /**
      * Returns the bounding box of the scene graph.
@@ -588,6 +595,10 @@ public:
     void getDimensions(float& fHeight, float& fWidth) const;
     float getMaxDimension() const;
     SbVec3f getFocalPoint() const;
+    /** Double-precision focal point. The float variant quantizes to the
+     * 64 mm grid at 1e9 mm absolute coordinates, which visibly shifts the
+     * camera when used as a rotation/reposition anchor. */
+    SbVec3d getFocalPointD() const;
 
     NavigationStyle* navigationStyle() const;
 
@@ -596,8 +607,18 @@ public:
 
     virtual PyObject* getPyObject();
 
-    bool getSceneBoundBox(SbBox3f& box) const;
     bool getSceneBoundBox(Base::BoundBox3d& box) const;
+
+    //! Double-precision bounding box of the physical object group (objectGroup)
+    bool getObjectBoundBox(Base::BoundBox3d& box) const;
+
+    /** Mark the camera near/far planes as stale after a scene change.
+     *
+     * The planes are refreshed from the double-precision object bounds before
+     * the next redraw.  Unlike fitting, this does not move or zoom the camera;
+     * it only keeps the clipping range in sync with the geometry.
+     */
+    void markClippingDirty();
 
 Q_SIGNALS:
     void cameraChanged();
@@ -608,7 +629,7 @@ protected:
     void renderRubberbandOverlay();
     void renderFramebuffer();
     void renderGLImage();
-    void animatedViewAll(const SbBox3f& bbox, int steps, int ms);
+    void animatedViewAll(const SbBox3d& bbox, int steps, int ms);
     void actualRedraw() override;
     void setSeekMode(bool on) override;
     void afterRealizeHook() override;
@@ -648,6 +669,7 @@ private:
     void syncNaviCubeVisibility();
     void drawAxisCross();
     void drawSingleBackground(const QColor&);
+    void refreshClippingPlanes();
     void recoverFromRenderMemoryException();
     void renderDelayedAnnotations(SoGLRenderAction* glra);
     void renderGLActionScene(const QColor& backgroundColor, SoGLRenderAction* glra);
@@ -742,6 +764,10 @@ private:
 
     std::string overrideMode;
     Gui::Document* guiDocument = nullptr;
+
+    //! The camera near/far planes need to be re-derived from the object bounds
+    //! before the next redraw because the scene geometry changed.
+    bool clippingDirty = false;
 
     ViewerEventFilter* viewerEventFilter {nullptr};
 

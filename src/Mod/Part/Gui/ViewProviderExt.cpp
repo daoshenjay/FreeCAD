@@ -49,6 +49,9 @@
 
 #include <QAction>
 #include <QMenu>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
 #include <sstream>
 
 #include <Inventor/SoPickedPoint.h>
@@ -65,11 +68,13 @@
 #include <Inventor/nodes/SoPolygonOffset.h>
 #include <Inventor/nodes/SoSeparator.h>
 #include <Inventor/nodes/SoShapeHints.h>
+#include <Inventor/nodes/SoTranslation.h>
 
 #include <boost/algorithm/string/predicate.hpp>
 
 #include <App/Application.h>
 #include <App/Document.h>
+#include <App/ElementNamingUtils.h>
 #include <Base/Console.h>
 #include <Base/Parameter.h>
 #include <Base/TimeInfo.h>
@@ -77,6 +82,7 @@
 
 #include <Gui/BitmapFactory.h>
 #include <Gui/Control.h>
+#include <Gui/Inventor/SoFCTransform.h>
 #include <Gui/Selection/SoFCSelectionAction.h>
 #include <Gui/Selection/SoFCUnifiedSelection.h>
 #include <Gui/ViewParams.h>
@@ -288,6 +294,9 @@ ViewProviderPartExt::~ViewProviderPartExt()
     pcPointStyle->unref();
     pShapeHints->unref();
     coords->unref();
+    if (visualCoordOffset) {
+        visualCoordOffset->unref();
+    }
     faceset->unref();
     norm->unref();
     normb->unref();
@@ -461,6 +470,71 @@ bool ViewProviderPartExt::allowOverride(const App::DocumentObject&) const
     return is<ViewProviderPartExt>();
 }
 
+Base::BoundBox3d ViewProviderPartExt::_getBoundingBox(
+    const char* subname,
+    const Base::Matrix4D* mat,
+    bool transform,
+    const Gui::View3DInventorViewer* viewer,
+    int depth
+) const
+{
+    App::DocumentObject* obj = getObject();
+    if (auto* feature = dynamic_cast<Part::Feature*>(obj)) {
+        const bool whole = !subname || !subname[0];
+        // Plain element of this very object ("Edge1"). Names containing a
+        // dot are nested sub objects (handled by recursion in the base
+        // class), mapped element names go through the Coin path as before.
+        const bool element =
+            !whole && strchr(subname, '.') == nullptr && !Data::isMappedElement(subname);
+
+        // A whole object with sub objects is decomposed into its children
+        // by ViewProviderDocumentObject::_getBoundingBox(); each child
+        // then reaches this override itself.
+        const bool recurseIntoChildren =
+            whole && !obj->getSubObjects(App::DocumentObject::GS_SELECT).empty();
+
+        if ((whole || element) && !recurseIntoChildren) {
+            try {
+                Part::TopoShape shape = feature->Shape.getShape();
+                bool resolvable = true;
+                // ViewProvider::_getBoundingBox() measures without the
+                // object's own placement when transform is false, and for
+                // element queries ViewProviderDocumentObject always passes
+                // transform false. The shape location mirrors the placement
+                // property, so stripping it reproduces those semantics.
+                if (element || !transform) {
+                    shape.setTransform(Base::Matrix4D());
+                }
+                if (element) {
+                    const TopoDS_Shape sub = shape.getSubShape(subname, true);
+                    if (sub.IsNull()) {
+                        // Element not resolvable from the shape; let the
+                        // Coin based path try.
+                        resolvable = false;
+                    }
+                    else {
+                        shape = Part::TopoShape(sub);
+                    }
+                }
+                if (resolvable) {
+                    Base::BoundBox3d box = shape.getBoundBox();
+                    if (mat) {
+                        box = box.Transformed(*mat);
+                    }
+                    if (box.IsValid()) {
+                        return box;
+                    }
+                }
+            }
+            catch (const std::exception&) {
+                // Fall through to the generic Coin based path, e.g. for
+                // shapes without valid geometry.
+            }
+        }
+    }
+    return ViewProviderDocumentObject::_getBoundingBox(subname, mat, transform, viewer, depth);
+}
+
 void ViewProviderPartExt::attach(App::DocumentObject* pcFeat)
 {
     // call parent attach method
@@ -527,6 +601,33 @@ void ViewProviderPartExt::attach(App::DocumentObject* pcFeat)
 
     // Move 'coords' before the switch
     pcRoot->insertChild(coords, pcRoot->findChild(pcModeSwitch));
+
+    // Shapes with large absolute local coordinates are rendered relative to
+    // a reference point so the float32 vertices stay in a range where the
+    // float32 ULP is insignificant. The reference point is added back
+    // through this transform, see setupCoinGeometry().
+    if (hasVisualCoordOffset()) {
+        visualCoordOffset = new Gui::SoFCTransform();
+        visualCoordOffset->ref();
+        visualCoordOffset->setName("VisualCoordOffset");
+        pcRoot->insertChild(visualCoordOffset, pcRoot->findChild(pcModeSwitch));
+    }
+    else {
+        // View providers that opt out of the automatic shape-derived offset (2D
+        // objects, sketches) manage it themselves through setCoinReferenceOffset().
+        // Placed as first child of each leaf so it covers faces, edges and points of
+        // every display mode without touching the grid/edit nodes appended to pcRoot.
+        pcShapeRefTransform = new SoTranslation();
+        pcShapeRefTransform->setName("ShapeRefTransform");
+        pcShapeRefTransform->translation.setValue(
+            static_cast<float>(coinReferenceOffset.x),
+            static_cast<float>(coinReferenceOffset.y),
+            static_cast<float>(coinReferenceOffset.z)
+        );
+        pcFlatRoot->insertChild(pcShapeRefTransform, 0);
+        wireframe->insertChild(pcShapeRefTransform, 0);
+        pcPointsRoot->insertChild(pcShapeRefTransform, 0);
+    }
 
     // putting all together with the switch
     addDisplayMaskMode(pcNormalRoot, "Flat Lines");
@@ -1048,6 +1149,63 @@ void ViewProviderPartExt::unsetEdit(int ModNum)
     }
 }
 
+namespace
+{
+// Above this magnitude (in mm) the float32 ULP of the raw vertex
+// coordinates becomes visually significant (0.12 mm at 1e6 mm), so the
+// shape is rendered relative to a reference point taken from its bounding
+// box. Below it the vertices are written unchanged, i.e. the exact
+// historic output is preserved.
+constexpr double visualCoordOffsetThreshold = 1.0e6;
+
+/** Reference point for the float32 safe rendering frame.
+ *
+ * Returns the center of the shape's bounding box when the local
+ * coordinates are far away from the origin, otherwise the zero vector.
+ * The caller must pass the shape with its top level location already
+ * stripped, i.e. the same coordinate system the Coin vertices use.
+ */
+Base::Vector3d computeVisualCoordOffset(const TopoDS_Shape& shape)
+{
+    Bnd_Box box;
+    BRepBndLib::Add(shape, box);
+    if (box.IsVoid()) {
+        return Base::Vector3d();
+    }
+    Standard_Real x0, y0, z0, x1, y1, z1;
+    box.Get(x0, y0, z0, x1, y1, z1);
+    const double maxAbs = std::max(
+        {std::fabs(x0),
+         std::fabs(y0),
+         std::fabs(z0),
+         std::fabs(x1),
+         std::fabs(y1),
+         std::fabs(z1)}
+    );
+    if (maxAbs < visualCoordOffsetThreshold) {
+        return Base::Vector3d();
+    }
+
+    // The reference point is added back through a float32 transform node, so
+    // it must be exactly representable in float32. An arbitrary double such
+    // as the box center would be rounded to the float32 grid on storage (64 mm
+    // at 1e9 mm) and shift the whole rendered shape by up to half a grid step
+    // away from the exact bounding box the fit and the clipping planes are
+    // computed from: a tight fit clipped the corners and a rotation sliced
+    // through the body. With a float32 exact offset the rendered position
+    // float32(offset) + float32(vertex - offset) reproduces the exact vertex
+    // again.
+    const auto snapToFloat = [](double value) {
+        return static_cast<double>(static_cast<float>(value));
+    };
+    return Base::Vector3d(
+        snapToFloat(0.5 * (x0 + x1)),
+        snapToFloat(0.5 * (y0 + y1)),
+        snapToFloat(0.5 * (z0 + z1))
+    );
+}
+}  // namespace
+
 void ViewProviderPartExt::setupCoinGeometry(
     TopoDS_Shape shape,
     SoCoordinate3* coords,
@@ -1057,10 +1215,15 @@ void ViewProviderPartExt::setupCoinGeometry(
     SoBrepPointSet* nodeset,
     double deviation,
     double angularDeflection,
-    bool normalsFromUV
+    bool normalsFromUV,
+    SoTransform* offsetNode,
+    const Base::Vector3d& offset
 )
 {
     if (Part::Tools::isShapeEmpty(shape)) {
+        if (offsetNode) {
+            offsetNode->translation.setValue(0.0F, 0.0F, 0.0F);
+        }
         coords->point.setNum(0);
         norm->vector.setNum(0);
         faceset->coordIndex.setNum(0);
@@ -1113,6 +1276,28 @@ void ViewProviderPartExt::setupCoinGeometry(
     // are set in the placement property
     TopLoc_Location aLoc;
     shape.Location(aLoc);
+
+    // The vertices are written relative to this reference point and the
+    // point is added back through offsetNode, so the float32 vertices stay
+    // small while the world position stays exact (up to the float32 ULP of
+    // the reference point itself, like for large placements). Without an
+    // offset node (other callers of this function) the vertices must stay
+    // in their original coordinate system. An explicit offset (used by view
+    // providers that opt out of the automatic offset) takes precedence.
+    const bool hasExplicitOffset =
+        (offset.x != 0.0 || offset.y != 0.0 || offset.z != 0.0);
+    const Base::Vector3d coordOffset =
+        hasExplicitOffset ? offset
+                          : (offsetNode ? computeVisualCoordOffset(shape) : Base::Vector3d());
+    if (offsetNode) {
+        offsetNode->translation.setValue(
+            static_cast<float>(coordOffset.x),
+            static_cast<float>(coordOffset.y),
+            static_cast<float>(coordOffset.z)
+        );
+    }
+    const bool shifted = (coordOffset.x != 0.0 || coordOffset.y != 0.0 || coordOffset.z != 0.0);
+    const gp_Vec negOffset(-coordOffset.x, -coordOffset.y, -coordOffset.z);
 
     // count triangles and nodes in the mesh
     TopTools_IndexedMapOfShape faceMap;
@@ -1281,6 +1466,14 @@ void ViewProviderPartExt::setupCoinGeometry(
             norms[faceNodeOffset + N2 - 1] += Base::convertTo<SbVec3f>(NV2);
             norms[faceNodeOffset + N3 - 1] += Base::convertTo<SbVec3f>(NV3);
 
+            // shift into the float32 safe rendering frame; the normals
+            // above are directions and must not be translated
+            if (shifted) {
+                V1.Translate(negOffset);
+                V2.Translate(negOffset);
+                V3.Translate(negOffset);
+            }
+
             // set the vertices
             verts[faceNodeOffset + N1 - 1] = Base::convertTo<SbVec3f>(V1);
             verts[faceNodeOffset + N2 - 1] = Base::convertTo<SbVec3f>(V2);
@@ -1329,6 +1522,9 @@ void ViewProviderPartExt::setupCoinGeometry(
                     if (!identity) {
                         p.Transform(myTransf);
                     }
+                    if (shifted) {
+                        p.Translate(negOffset);
+                    }
                     verts[index] = Base::convertTo<SbVec3f>(p);
                 }
 
@@ -1370,6 +1566,9 @@ void ViewProviderPartExt::setupCoinGeometry(
                     if (!identity) {
                         pnt.Transform(myTransf);
                     }
+                    if (shifted) {
+                        pnt.Translate(negOffset);
+                    }
                     int index = faceNodeOffset + j - 1;
                     verts[index] = Base::convertTo<SbVec3f>(pnt);
                     lineSetMap[i].push_back(index);
@@ -1385,6 +1584,9 @@ void ViewProviderPartExt::setupCoinGeometry(
     for (int i = 0; i < vertexMap.Extent(); i++) {
         const TopoDS_Vertex& aVertex = TopoDS::Vertex(vertexMap(i + 1));
         gp_Pnt pnt = BRep_Tool::Pnt(aVertex);
+        if (shifted) {
+            pnt.Translate(negOffset);
+        }
 
         verts[faceNodeOffset + i] = Base::convertTo<SbVec3f>(pnt);
         coordsMap[i + 1] = faceNodeOffset + i;
@@ -1473,7 +1675,8 @@ void ViewProviderPartExt::setupCoinGeometry(
     SoFCShape* node,
     double deviation,
     double angularDeflection,
-    bool normalsFromUV
+    bool normalsFromUV,
+    const Base::Vector3d& offset
 )
 {
     setupCoinGeometry(
@@ -1485,8 +1688,27 @@ void ViewProviderPartExt::setupCoinGeometry(
         node->nodeset,
         deviation,
         angularDeflection,
-        normalsFromUV
+        normalsFromUV,
+        nullptr,
+        offset
     );
+}
+
+void ViewProviderPartExt::setCoinReferenceOffset(const Base::Vector3d& offset)
+{
+    coinReferenceOffset = offset;
+    if (pcShapeRefTransform) {
+        pcShapeRefTransform->translation.setValue(
+            static_cast<float>(offset.x),
+            static_cast<float>(offset.y),
+            static_cast<float>(offset.z)
+        );
+    }
+
+    // The vertices are stored relative to a different reference now, so they must be
+    // re-computed even when the shape itself did not change.
+    VisualTouched = true;
+    updateVisual();
 }
 
 void ViewProviderPartExt::updateVisual()
@@ -1531,12 +1753,18 @@ void ViewProviderPartExt::updateVisual()
             nodeset,
             Deviation.getValue(),
             AngularDeflection.getValue(),
-            NormalsFromUV
+            NormalsFromUV,
+            visualCoordOffset,
+            coinReferenceOffset
         );
 
         lastRenderedShape = shape;
 
         VisualTouched = false;
+
+        // The rendering frame may have changed with the shape, so refresh
+        // the bounding box wireframe which is rendered inside it.
+        updateBoundingBox();
     }
     catch (const Standard_Failure& e) {
         FC_ERR(

@@ -30,6 +30,7 @@
 #include <map>
 
 #include <App/PropertyUnits.h>
+#include <Base/Vector3D.h>
 #include <Gui/ViewProviderGeometryObject.h>
 #include <Gui/ViewProviderTextureExtension.h>
 
@@ -52,11 +53,13 @@ class SbVec3f;
 class SoSphere;
 class SoScale;
 class SoCoordinate3;
+class SoTransform;
 class SoIndexedFaceSet;
 class SoNormal;
 class SoNormalBinding;
 class SoMaterialBinding;
 class SoIndexedLineSet;
+class SoTranslation;
 
 namespace PartGui
 {
@@ -189,7 +192,9 @@ public:
         SoBrepPointSet* nodeset,
         double deviation,
         double angularDeflection,
-        bool normalsFromUV = false
+        bool normalsFromUV = false,
+        SoTransform* offsetNode = nullptr,
+        const Base::Vector3d& offset = Base::Vector3d()
     );
 
     static void setupCoinGeometry(
@@ -197,8 +202,14 @@ public:
         SoFCShape* node,
         double deviation,
         double angularDeflection,
-        bool normalsFromUV = false
+        bool normalsFromUV = false,
+        const Base::Vector3d& offset = Base::Vector3d()
     );
+
+    /// Sets the local reference the rendered vertices are stored relative to, so Coin's
+    /// float32 coordinates stay precise when a shape sits far from the origin. The offset is
+    /// re-applied by a translation node in the scene graph, keeping the rendered result unchanged.
+    void setCoinReferenceOffset(const Base::Vector3d& offset);
 
 protected:
     bool setEdit(int ModNum) override;
@@ -210,6 +221,42 @@ protected:
     void onChanged(const App::Property* prop) override;
     bool loadParameter();
     void updateVisual();
+    /** Whether this view provider installs the visual coordinate offset node.
+     *
+     * The node compensates float32 vertex quantization for shapes whose
+     * local coordinates are far away from the origin (see
+     * setupCoinGeometry()). View providers that render their own parallel
+     * scene graphs below the shared root (grids, sketch edit mode, ...)
+     * must opt out so those graphs keep their exact placement.
+     */
+    virtual bool hasVisualCoordOffset() const
+    {
+        return true;
+    }
+    /** Double precision bounding box for shapes.
+     *
+     * The generic implementation measures the Coin scene graph, whose
+     * vertex coordinates are float32: at large coordinates (e.g. 1e9 mm)
+     * the float32 ULP is 64 mm, so any geometry smaller than that
+     * collapses to a point and fitting the camera to it fails. The shape
+     * itself stores double precision coordinates, so queries that can be
+     * answered from the shape are answered here; everything else falls
+     * back to the Coin based implementation.
+     *
+     * Semantics match ViewProvider::_getBoundingBox(): with
+     * \a transform the object's own placement is included, without it the
+     * box is relative to the placement (callers then compose it with
+     * their own matrix). Element subnames (e.g. "Edge1") are always
+     * resolved without the object's own placement, like the Coin element
+     * path in ViewProviderDocumentObject::_getBoundingBox().
+     */
+    Base::BoundBox3d _getBoundingBox(
+        const char* subname = 0,
+        const Base::Matrix4D* mat = 0,
+        bool transform = true,
+        const Gui::View3DInventorViewer* viewer = 0,
+        int depth = 0
+    ) const override;
     void handleChangedPropertyName(
         Base::XMLReader& reader,
         const char* TypeName,
@@ -227,6 +274,11 @@ protected:
     SoShapeHints* pShapeHints;
 
     SoCoordinate3* coords;
+    // Compensates the float32 quantization of the shape coordinates for
+    // large absolute local geometry; null when hasVisualCoordOffset() is
+    // false. Kept as SoTransform to avoid a Gui Inventor include here, the
+    // concrete node is a Gui::SoFCTransform.
+    SoTransform* visualCoordOffset {nullptr};
     SoBrepFaceSet* faceset;
     SoNormal* norm;
     SoNormalBinding* normb;
@@ -236,6 +288,11 @@ protected:
     bool VisualTouched;
     bool NormalsFromUV;
     bool faceHighlightActive = false;
+
+    /// local reference the stored vertices are relative to (see setCoinReferenceOffset)
+    Base::Vector3d coinReferenceOffset {0.0, 0.0, 0.0};
+    /// re-applies coinReferenceOffset after the vertices were shifted by it; nullptr until attach()
+    SoTranslation* pcShapeRefTransform = nullptr;
 
 private:
     Gui::ViewProviderFaceTexture texture;

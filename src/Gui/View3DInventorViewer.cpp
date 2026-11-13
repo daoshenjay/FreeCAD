@@ -42,8 +42,14 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 
 #include <Inventor/SbBox.h>
+#include <Inventor/SbDPLine.h>
+#include <Inventor/SbDPViewVolume.h>
+#include <Inventor/SbVec2d.h>
+#include <Inventor/SbVec3d.h>
+#include <Inventor/SbViewVolume.h>
 #include <Inventor/sensors/SoTimerSensor.h>
 #include <Inventor/SoEventManager.h>
 #include <Inventor/SoPickedPoint.h>
@@ -166,6 +172,38 @@
 
 
 FC_LOG_LEVEL_INIT("3DViewer", true, true)
+
+namespace
+{
+// Double-precision ray/plane intersection used by the screen->world helpers.
+// Coin's SbPlane/SbLine path is float32 and quantizes points far from the origin.
+bool intersectRayPlaneDP(
+    const SbDPLine& ray,
+    const SbVec3d& planePoint,
+    const SbVec3d& planeNormal,
+    SbVec3d& out
+)
+{
+    const double denom = planeNormal.dot(ray.getDirection());
+    if (!std::isfinite(denom) || std::fabs(denom) < std::numeric_limits<double>::epsilon()) {
+        return false;
+    }
+    const double t = planeNormal.dot(planePoint - ray.getPosition()) / denom;
+    out = ray.getPosition() + ray.getDirection() * t;
+    return std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2]);
+}
+
+// Project normalized viewport coordinates through the double-precision view volume.
+bool projectNormalizedToRayDP(const SbViewVolume& vol, const SbVec2f& pnt2d, SbDPLine& ray)
+{
+    vol.getDPViewVolume().projectPointToLine(
+        SbVec2d(static_cast<double>(pnt2d[0]), static_cast<double>(pnt2d[1])),
+        ray
+    );
+    return std::isfinite(ray.getPosition()[0]) && std::isfinite(ray.getPosition()[1])
+        && std::isfinite(ray.getPosition()[2]);
+}
+}  // namespace
 
 // #define FC_LOGGING_CB
 
@@ -1067,7 +1105,7 @@ void View3DInventorViewer::init()
 
     // NOLINTBEGIN
     auto cam = new SoOrthographicCamera;
-    cam->position = SbVec3f(0, 0, 1);
+    cam->position = SbVec3d(0, 0, 1);
     cam->height = 1;
     cam->nearDistance = 0.5;
     cam->farDistance = 1.5;
@@ -1131,7 +1169,7 @@ void View3DInventorViewer::init()
 
     // NOLINTBEGIN
     cam = new SoOrthographicCamera;
-    cam->position = SbVec3f(0, 0, 5);
+    cam->position = SbVec3d(0, 0, 5);
     cam->height = 10;
     cam->nearDistance = 0;
     cam->farDistance = 10;
@@ -3242,8 +3280,36 @@ bool View3DInventorViewer::renderToFramebuffer(
     return true;
 }
 
+void View3DInventorViewer::markClippingDirty()
+{
+    clippingDirty = true;
+}
+
+/** Bring the camera clipping range in line with the current object bounds.
+ *
+ * A primitive that is resized can grow around the camera.  Coin's automatic
+ * near/far update then refuses to touch the camera because the scene box
+ * straddles the camera plane, leaving the planes fitted to the old, smaller
+ * shape and clipping the new one until the user rotates the view (rotation
+ * re-derives the planes in NavigationStyle::reorientCamera()).  Refresh them
+ * here instead, using the same double-precision object bounds, and only widen
+ * the existing range so the automatic path cannot clip visible content.
+ */
+void View3DInventorViewer::refreshClippingPlanes()
+{
+    if (!clippingDirty) {
+        return;
+    }
+    clippingDirty = false;
+    if (navigation) {
+        navigation->updateClippingPlanes(getSoRenderManager()->getCamera(), true);
+    }
+}
+
 void View3DInventorViewer::actualRedraw()
 {
+    refreshClippingPlanes();
+
     switch (renderType) {
         case Native:
             renderScene();
@@ -3525,6 +3591,11 @@ void View3DInventorViewer::setSeekMode(bool on)
 
 SbVec3f View3DInventorViewer::getFocalPoint() const
 {
+    return SbVec3f(getFocalPointD());
+}
+
+SbVec3d View3DInventorViewer::getFocalPointD() const
+{
     const SoCamera* camera = getCamera();
     if (!camera) {
         return {0., 0., 0.};
@@ -3532,7 +3603,8 @@ SbVec3f View3DInventorViewer::getFocalPoint() const
 
     SbVec3f direction;
     camera->orientation.getValue().multVec(SbVec3f(0, 0, -1), direction);
-    return camera->position.getValue() + camera->focalDistance.getValue() * direction;
+    return camera->position.getValue()
+        + SbVec3d(direction) * double(camera->focalDistance.getValue());
 }
 
 float View3DInventorViewer::getMaxDimension() const
@@ -3739,11 +3811,6 @@ Base::BoundBox2d View3DInventorViewer::getViewportOnXYPlaneOfPlacement(Base::Pla
     Base::Vector3d zAxis(0, 0, 1);
     rot.multVec(zAxis, zAxis);
 
-    // Get the position and convert Base::Vector3d to SbVec3f
-    SbVec3f planeNormal(zAxis.x, zAxis.y, zAxis.z);
-    SbVec3f planePosition(pos.x, pos.y, pos.z);
-    SbPlane xyPlane(planeNormal, planePosition);
-
     const SbViewportRegion& vp = this->getSoRenderManager()->getViewportRegion();
     SbViewVolume vol = pCam->getViewVolume();
 
@@ -3760,12 +3827,16 @@ Base::BoundBox2d View3DInventorViewer::getViewportOnXYPlaneOfPlacement(Base::Pla
             y = (y - 0.5f * dY) / fRatio + 0.5f * dY;
         }
 
-        SbLine line;
-        vol.projectPointToLine(SbVec2f(x, y), line);
+        SbDPLine line;
+        if (!projectNormalizedToRayDP(vol, SbVec2f(x, y), line)) {
+            return;
+        }
 
-        SbVec3f pt;
-        // Intersection point on the XY plane.
-        if (!xyPlane.intersect(line, pt)) {
+        // Intersection point on the XY plane (double precision).
+        const SbVec3d planeNormal(zAxis.x, zAxis.y, zAxis.z);
+        const SbVec3d planePoint(pos.x, pos.y, pos.z);
+        SbVec3d pt;
+        if (!intersectRayPlaneDP(line, planePoint, planeNormal, pt)) {
             return;
         }
 
@@ -3788,7 +3859,7 @@ Base::BoundBox2d View3DInventorViewer::getViewportOnXYPlaneOfPlacement(Base::Pla
     return projBBox.ProjectBox(&proj);
 }
 
-SbVec3f View3DInventorViewer::getPointOnXYPlaneOfPlacement(
+SbVec3d View3DInventorViewer::getPointOnXYPlaneOfPlacement(
     const SbVec2s& pnt,
     const Base::Placement& plc
 ) const
@@ -3801,57 +3872,31 @@ SbVec3f View3DInventorViewer::getPointOnXYPlaneOfPlacement(
     }
 
     SbViewVolume vol = pCam->getViewVolume();
-    SbLine line;
-    vol.projectPointToLine(pnt2d, line);
+    SbDPLine line;
+    if (!projectNormalizedToRayDP(vol, pnt2d, line)) {
+        throw Base::RuntimeError("No intersection found");
+    }
 
     // Calculate the plane using plc
     Base::Rotation rot = plc.getRotation();
     Base::Vector3d normalVector = rot.multVec(Base::Vector3d(0, 0, 1));
-    SbVec3f planeNormal = Base::convertTo<SbVec3f>(normalVector);
-
-    // Get the position and convert Base::Vector3d to SbVec3f
     Base::Vector3d pos = plc.getPosition();
-    SbVec3f planePosition = Base::convertTo<SbVec3f>(pos);
-    SbPlane xyPlane(planeNormal, planePosition);
 
-    SbVec3f pt;
-    if (xyPlane.intersect(line, pt)) {
+    const SbVec3d planeNormal(normalVector.x, normalVector.y, normalVector.z);
+    const SbVec3d planePoint(pos.x, pos.y, pos.z);
+
+    SbVec3d pt;
+    if (intersectRayPlaneDP(line, planePoint, planeNormal, pt)) {
         return pt;  // Intersection point on the XY plane
     }
 
     throw Base::RuntimeError("No intersection found");
 }
 
-SbVec3f projectPointOntoPlane(const SbVec3f& point, const SbPlane& plane)
-{
-    SbVec3f planeNormal = plane.getNormal();
-    float d = plane.getDistanceFromOrigin();
-    float distance = planeNormal.dot(point) + d;
-    return point - planeNormal * distance;
-}
-
-// Project a line onto a plane
-SbLine projectLineOntoPlane(const SbVec3f& p1, const SbVec3f& p2, const SbPlane& plane)
-{
-    SbVec3f projectedPoint1 = projectPointOntoPlane(p1, plane);
-    SbVec3f projectedPoint2 = projectPointOntoPlane(p2, plane);
-    return SbLine(projectedPoint1, projectedPoint2);
-}
-
-SbVec3f intersection(const SbVec3f& p11, const SbVec3f& p12, const SbVec3f& p21, const SbVec3f& p22)
-{
-    SbVec3f da = p12 - p11;
-    SbVec3f db = p22 - p21;
-    SbVec3f dc = p21 - p11;
-
-    double s = (dc.cross(db)).dot(da.cross(db)) / da.cross(db).sqrLength();
-    return p11 + da * s;
-}
-
-SbVec3f View3DInventorViewer::getPointOnLine(
+SbVec3d View3DInventorViewer::getPointOnLine(
     const SbVec2s& pnt,
-    const SbVec3f& axisCenter,
-    const SbVec3f& axis
+    const SbVec3d& axisCenter,
+    const SbVec3d& axis
 ) const
 {
     SbVec2f pnt2d = getNormalizedPosition(pnt);
@@ -3873,40 +3918,58 @@ SbVec3f View3DInventorViewer::getPointOnLine(
         focalDist = 0.5F * (nearDist + farDist);  // NOLINT
     }
 
-    SbLine line;
-    SbVec3f pt, ptOnFocalPlaneAndOnLine, ptOnFocalPlane;
-    SbPlane focalPlane = vol.getPlane(focalDist);
-    vol.projectPointToLine(pnt2d, line);
-    focalPlane.intersect(line, ptOnFocalPlane);
+    SbDPLine line;
+    SbVec3d pt, ptOnFocalPlaneAndOnLine, ptOnFocalPlane;
+    if (!projectNormalizedToRayDP(vol, pnt2d, line)) {
+        return {};
+    }
 
-    // Check if line is orthogonal to the focal plane
-    SbVec3f focalPlaneNormal = focalPlane.getNormal();
-    float dotProduct = fabs(axis.dot(focalPlaneNormal));
+    const SbDPViewVolume& dpvol = vol.getDPViewVolume();
+    const SbVec3d& projDir = dpvol.getProjectionDirection();
+    const SbVec3d planeNormal = -projDir;
+    const SbVec3d planePoint = dpvol.getProjectionPoint() + projDir * static_cast<double>(focalDist);
+
+    if (!intersectRayPlaneDP(line, planePoint, planeNormal, ptOnFocalPlane)) {
+        return {};
+    }
+
+    // Check if axis is orthogonal to the focal plane
+    const double dotProduct = std::fabs(axis.dot(planeNormal));
     if (dotProduct > (1.0 - 1e-6)) {
         return ptOnFocalPlane;
     }
 
-    SbLine projectedLine = projectLineOntoPlane(axisCenter, axisCenter + axis, focalPlane);
-    ptOnFocalPlaneAndOnLine = projectedLine.getClosestPoint(ptOnFocalPlane);
+    // Project the axis onto the focal plane and take the closest point to the
+    // ray/focal-plane intersection.
+    const SbVec3d axisProj = axis - planeNormal * axis.dot(planeNormal);
+    if (axisProj.sqrLength() < std::numeric_limits<double>::epsilon()) {
+        return ptOnFocalPlane;
+    }
+    const SbVec3d toPoint = ptOnFocalPlane - axisCenter;
+    ptOnFocalPlaneAndOnLine = axisCenter + axisProj * (toPoint.dot(axisProj) / axisProj.sqrLength());
 
-    // now we need the intersection point between
-    // - the line passing by ptOnFocalPlaneAndOnLine normal to focalPlane
-    // - The line (axisCenter, axisCenter + axis)
+    // Intersect the line through that point along the plane normal with the axis line.
+    // Solve: ptOnFocalPlaneAndOnLine + s * planeNormal == axisCenter + t * axis
+    const SbVec3d w0 = ptOnFocalPlaneAndOnLine - axisCenter;
+    const double a = planeNormal.dot(planeNormal);
+    const double b = planeNormal.dot(axis);
+    const double c = axis.dot(axis);
+    const double d = planeNormal.dot(w0);
+    const double e = axis.dot(w0);
+    const double denom = a * c - b * b;
+    if (std::fabs(denom) < std::numeric_limits<double>::epsilon()) {
+        return ptOnFocalPlaneAndOnLine;
+    }
+    const double s = (b * e - c * d) / denom;
+    pt = ptOnFocalPlaneAndOnLine + planeNormal * s;
 
-    // Line normal to focal plane through ptOnFocalPlaneAndOnLine
-    SbLine normalLine(ptOnFocalPlaneAndOnLine, ptOnFocalPlaneAndOnLine + focalPlaneNormal);
-    SbLine axisLine(axisCenter, axisCenter + axis);
-    pt = intersection(
-        ptOnFocalPlaneAndOnLine,
-        ptOnFocalPlaneAndOnLine + focalPlaneNormal,
-        axisCenter,
-        axisCenter + axis
-    );
-
+    if (!std::isfinite(pt[0]) || !std::isfinite(pt[1]) || !std::isfinite(pt[2])) {
+        return {};
+    }
     return pt;
 }
 
-SbVec3f View3DInventorViewer::getPointOnFocalPlane(const SbVec2s& pnt) const
+SbVec3d View3DInventorViewer::getPointOnFocalPlane(const SbVec2s& pnt) const
 {
     SbVec2f pnt2d = getNormalizedPosition(pnt);
     SoCamera* pCam = this->getSoRenderManager()->getCamera();
@@ -3926,12 +3989,20 @@ SbVec3f View3DInventorViewer::getPointOnFocalPlane(const SbVec2s& pnt) const
         focalDist = 0.5F * (nearDist + farDist);  // NOLINT
     }
 
-    SbLine line;
-    SbVec3f pt;
-    SbPlane focalPlane = vol.getPlane(focalDist);
-    vol.projectPointToLine(pnt2d, line);
-    focalPlane.intersect(line, pt);
+    SbDPLine line;
+    if (!projectNormalizedToRayDP(vol, pnt2d, line)) {
+        return {};
+    }
 
+    const SbDPViewVolume& dpvol = vol.getDPViewVolume();
+    const SbVec3d& projDir = dpvol.getProjectionDirection();
+    const SbVec3d planeNormal = -projDir;
+    const SbVec3d planePoint = dpvol.getProjectionPoint() + projDir * static_cast<double>(focalDist);
+
+    SbVec3d pt;
+    if (!intersectRayPlaneDP(line, planePoint, planeNormal, pt)) {
+        return {};
+    }
     return pt;
 }
 
@@ -3947,6 +4018,25 @@ SbVec2s View3DInventorViewer::getPointOnViewport(const SbVec3f& pnt) const
 
     auto xpos = short(std::roundf(pt[0] * sp[0]));  // NOLINT
     auto ypos = short(std::roundf(pt[1] * sp[1]));  // NOLINT
+
+    return {xpos, ypos};
+}
+
+SbVec2s View3DInventorViewer::getPointOnViewport(const SbVec3d& pnt) const
+{
+    const SbViewportRegion& vp = this->getSoRenderManager()->getViewportRegion();
+    float fRatio = vp.getViewportAspectRatio();
+    const SbVec2s& sp = vp.getViewportSizePixels();
+    SbViewVolume vv = this->getSoRenderManager()->getCamera()->getViewVolume(fRatio);
+
+    // Double precision projection: the float32 view volume quantizes the
+    // camera translation at large coordinates and moves widgets (e.g. the
+    // on-view parameter spin boxes) to a fixed grid position.
+    SbVec3d pt(pnt);
+    vv.getDPViewVolume().projectToScreen(pt, pt);
+
+    auto xpos = short(std::round(pt[0] * sp[0]));  // NOLINT
+    auto ypos = short(std::round(pt[1] * sp[1]));  // NOLINT
 
     return {xpos, ypos};
 }
@@ -4023,10 +4113,10 @@ void View3DInventorViewer::getFarPlane(SbVec3f& rcPt, SbVec3f& rcNormal) const
     rcPt.setValue(dist * rcNormal[0], dist * rcNormal[1], dist * rcNormal[2]);
 }
 
-SbVec3f View3DInventorViewer::projectOnNearPlane(const SbVec2f& pt) const
+SbVec3d View3DInventorViewer::projectOnNearPlane(const SbVec2f& pt) const
 {
-    SbVec3f pt1;
-    SbVec3f pt2;
+    SbVec3d pt1;
+    SbVec3d pt2;
     SoCamera* cam = this->getSoRenderManager()->getCamera();
 
     // return invalid point
@@ -4035,14 +4125,18 @@ SbVec3f View3DInventorViewer::projectOnNearPlane(const SbVec2f& pt) const
     }
 
     SbViewVolume vol = cam->getViewVolume();
-    vol.projectPointToLine(pt, pt1, pt2);
+    vol.getDPViewVolume().projectPointToLine(
+        SbVec2d(static_cast<double>(pt[0]), static_cast<double>(pt[1])),
+        pt1,
+        pt2
+    );
     return pt1;
 }
 
-SbVec3f View3DInventorViewer::projectOnFarPlane(const SbVec2f& pt) const
+SbVec3d View3DInventorViewer::projectOnFarPlane(const SbVec2f& pt) const
 {
-    SbVec3f pt1;
-    SbVec3f pt2;
+    SbVec3d pt1;
+    SbVec3d pt2;
     SoCamera* cam = this->getSoRenderManager()->getCamera();
 
     // return invalid point
@@ -4051,11 +4145,15 @@ SbVec3f View3DInventorViewer::projectOnFarPlane(const SbVec2f& pt) const
     }
 
     SbViewVolume vol = cam->getViewVolume();
-    vol.projectPointToLine(pt, pt1, pt2);
+    vol.getDPViewVolume().projectPointToLine(
+        SbVec2d(static_cast<double>(pt[0]), static_cast<double>(pt[1])),
+        pt1,
+        pt2
+    );
     return pt2;
 }
 
-void View3DInventorViewer::projectPointToLine(const SbVec2s& pt, SbVec3f& pt1, SbVec3f& pt2) const
+void View3DInventorViewer::projectPointToLine(const SbVec2s& pt, SbVec3d& pt1, SbVec3d& pt2) const
 {
     SbVec2f pnt2d = getNormalizedPosition(pt);
     SoCamera* pCam = this->getSoRenderManager()->getCamera();
@@ -4065,7 +4163,11 @@ void View3DInventorViewer::projectPointToLine(const SbVec2s& pt, SbVec3f& pt1, S
     }
 
     SbViewVolume vol = pCam->getViewVolume();
-    vol.projectPointToLine(pnt2d, pt1, pt2);
+    vol.getDPViewVolume().projectPointToLine(
+        SbVec2d(static_cast<double>(pnt2d[0]), static_cast<double>(pnt2d[1])),
+        pt1,
+        pt2
+    );
 }
 
 void View3DInventorViewer::toggleClippingPlane(
@@ -4322,8 +4424,8 @@ void View3DInventorViewer::moveCameraTo(const SbRotation& orientation, const SbV
     if (isAnimationEnabled() && duration != 0) {
         startAnimation(
             orientation,
-            camera->position.getValue(),
-            position - camera->position.getValue(),
+            SbVec3f(camera->position.getValue()),
+            position - SbVec3f(camera->position.getValue()),
             duration,
             true
         );
@@ -4334,7 +4436,7 @@ void View3DInventorViewer::moveCameraTo(const SbRotation& orientation, const SbV
         orientation,
         NavigationStyle::OrientationChangeSource::Programmatic
     );
-    camera->position.setValue(position);
+    camera->position.setValue(SbVec3d(position));
 }
 
 bool View3DInventorViewer::getSceneBoundBox(Base::BoundBox3d& box) const
@@ -4347,8 +4449,10 @@ bool View3DInventorViewer::getSceneBoundBox(Base::BoundBox3d& box) const
     SoSkipBoundingBoxElement::set(action.getState(), SoSkipBoundingGroup::EXCLUDE_BBOX);
 
     if (guiDocument && ViewParams::instance()->getUseTightBoundingBox()) {
-        for (int i = 0; i < pcViewProviderRoot->getNumChildren(); ++i) {
-            auto node = pcViewProviderRoot->getChild(i);
+        // Tight path: resolve each node to its view provider so the double
+        // precision ViewProvider::getBoundingBox() is used where available.
+        // Non-view-provider nodes fall through to the float32 coin action.
+        auto addNodeBBox = [&](SoNode* node) {
             auto vp = guiDocument->getViewProvider(node);
             if (!vp) {
                 action.apply(node);
@@ -4358,14 +4462,34 @@ bool View3DInventorViewer::getSceneBoundBox(Base::BoundBox3d& box) const
                     bbox.getBounds(minx, miny, minz, maxx, maxy, maxz);
                     box.Add(Base::BoundBox3d(minx, miny, minz, maxx, maxy, maxz));
                 }
-                continue;
+                return;
             }
             if (!vp->isVisible()) {
-                continue;
+                return;
             }
             auto sbox = vp->getBoundingBox(nullptr, nullptr, true, this);
             if (sbox.IsValid()) {
                 box.Add(sbox);
+            }
+        };
+        for (int i = 0; i < pcViewProviderRoot->getNumChildren(); ++i) {
+            auto node = pcViewProviderRoot->getChild(i);
+            // objectGroup itself has no view provider; measuring it with the
+            // float32 action would re-add the collapsed sub-ULP box on top of
+            // the per-view-provider boxes computed below.
+            if (node == objectGroup) {
+                continue;
+            }
+            addNodeBBox(node);
+        }
+        // Physical object view providers are grouped below objectGroup (see
+        // addViewProvider()), which is not itself a view provider. Without
+        // descending into it the whole group would be measured by the
+        // float32 coin action, which collapses geometry smaller than the
+        // float32 ULP of the absolute coordinates (64 mm at 1e9 mm).
+        if (objectGroup) {
+            for (int i = 0; i < objectGroup->getNumChildren(); ++i) {
+                addNodeBBox(objectGroup->getChild(i));
             }
         }
     }
@@ -4399,11 +4523,21 @@ bool View3DInventorViewer::getSceneBoundBox(Base::BoundBox3d& box) const
     }
 
     // Coin3D camera seems stuck if zoomed to close because the boundbox is too
-    // small. So, we limit the boundbox size
+    // small. So, we limit the boundbox size. The margin must scale with the
+    // absolute coordinates: 0.1 mm around 1e9 mm vanishes in float32 camera
+    // math (the ULP is 64 mm there), so use 1e-9 * |coordinate| (1 mm at 1e9).
     const double minLength = 1e-7;
     if (std::fabs(box.MinX - box.MaxX) < minLength && std::fabs(box.MinY - box.MaxY) < minLength
         && std::fabs(box.MinZ - box.MaxZ) < minLength) {
-        const double margin = 0.1;
+        const double maxabs = std::max(
+            {std::fabs(box.MinX),
+             std::fabs(box.MaxX),
+             std::fabs(box.MinY),
+             std::fabs(box.MaxY),
+             std::fabs(box.MinZ),
+             std::fabs(box.MaxZ)}
+        );
+        const double margin = std::max(0.1, 1e-9 * maxabs);
         box.MinX -= margin;
         box.MinY -= margin;
         box.MinZ -= margin;
@@ -4414,61 +4548,123 @@ bool View3DInventorViewer::getSceneBoundBox(Base::BoundBox3d& box) const
     return true;
 }
 
-bool View3DInventorViewer::getSceneBoundBox(SbBox3f& box) const
+bool View3DInventorViewer::getObjectBoundBox(Base::BoundBox3d& box) const
 {
-    Base::BoundBox3d fcbox;
-    getSceneBoundBox(fcbox);
-    if (!fcbox.IsValid()) {
+    if (!objectGroup) {
         return false;
     }
-    box.setBounds(fcbox.MinX, fcbox.MinY, fcbox.MinZ, fcbox.MaxX, fcbox.MaxY, fcbox.MaxZ);
+
+    // Double-precision bounding box of the physical object group only. The
+    // float32 SoGetBoundingBoxAction collapses geometry smaller than the
+    // float32 ULP of the absolute coordinates (64 mm at 1e9 mm), which used
+    // to hand the navigation constraints a zero-radius bounding sphere.
+    Base::BoundBox3d result;
+
+    SoGetBoundingBoxAction action(this->getSoRenderManager()->getViewportRegion());
+    SoSkipBoundingBoxElement::set(action.getState(), SoSkipBoundingGroup::EXCLUDE_BBOX);
+
+    if (guiDocument && ViewParams::instance()->getUseTightBoundingBox()) {
+        // Tight path (same as getSceneBoundBox()): resolve each node to its
+        // view provider so the double-precision ViewProvider::getBoundingBox()
+        // is used where available. Non-view-provider nodes fall through to
+        // the float32 coin action.
+        for (int i = 0; i < objectGroup->getNumChildren(); ++i) {
+            SoNode* node = objectGroup->getChild(i);
+            auto vp = guiDocument->getViewProvider(node);
+            if (!vp) {
+                action.apply(node);
+                auto bbox = action.getBoundingBox();
+                if (isValidBBox(bbox)) {
+                    float minx, miny, minz, maxx, maxy, maxz;
+                    bbox.getBounds(minx, miny, minz, maxx, maxy, maxz);
+                    result.Add(Base::BoundBox3d(minx, miny, minz, maxx, maxy, maxz));
+                }
+                continue;
+            }
+            if (!vp->isVisible()) {
+                continue;
+            }
+            auto sbox = vp->getBoundingBox(nullptr, nullptr, true, this);
+            if (sbox.IsValid()) {
+                result.Add(sbox);
+            }
+        }
+    }
+    else {
+        action.apply(objectGroup);
+        auto bbox = action.getBoundingBox();
+        if (isValidBBox(bbox)) {
+            float minx, miny, minz, maxx, maxy, maxz;
+            bbox.getBounds(minx, miny, minz, maxx, maxy, maxz);
+            result = Base::BoundBox3d(minx, miny, minz, maxx, maxy, maxz);
+        }
+    }
+
+    if (!result.IsValid()) {
+        return false;
+    }
+
+    box = result;
     return true;
 }
 
-void View3DInventorViewer::animatedViewAll(const SbBox3f& box, int steps, int ms)
+void View3DInventorViewer::animatedViewAll(const SbBox3d& box, int steps, int ms)
 {
     SoCamera* cam = this->getSoRenderManager()->getCamera();
     if (!cam) {
         return;
     }
 
-    SbVec3f campos = cam->position.getValue();
+    SbVec3d campos = cam->position.getValue();
     SbRotation camrot = cam->orientation.getValue();
     SbViewportRegion vp = this->getSoRenderManager()->getViewportRegion();
 
     float aspectRatio = vp.getViewportAspectRatio();
 
-    SbSphere sphere;
-    sphere.circumscribe(box);
-    if (sphere.getRadius() == 0) {
+    // Bounding sphere in double: an SbSphere would round the center and
+    // radius to float32, which collapses boxes smaller than the float32
+    // ULP of the absolute coordinates (64 mm at 1e9 mm).
+    const SbVec3d center = box.getCenter();
+    double bxmin, bymin, bzmin, bxmax, bymax, bzmax;
+    box.getBounds(bxmin, bymin, bzmin, bxmax, bymax, bzmax);
+    const SbVec3d halfdiag(bxmax - bxmin, bymax - bymin, bzmax - bzmin);
+    const double radius = 0.5 * halfdiag.length();
+    if (radius == 0) {
         return;
     }
 
     SbVec3f direction;
-    SbVec3f pos(0.0F, 0.0F, 0.0F);
     camrot.multVec(SbVec3f(0, 0, -1), direction);
+    const SbVec3d dir(direction[0], direction[1], direction[2]);
 
     bool isOrthographic = false;
     float height = 0;
-    float diff = 0;
+    double diff = 0;
+    SbVec3d pos(0.0, 0.0, 0.0);
 
     if (cam->isOfType(SoOrthographicCamera::getClassTypeId())) {
         isOrthographic = true;
         height = static_cast<SoOrthographicCamera*>(cam)->height.getValue();  // NOLINT
+        // Target the same height viewBoundingBox() ends up with (see
+        // SoOrthographicCamera::viewBoundingBox): 2r for aspect >= 1 and
+        // 2r/aspect for a taller-than-wide viewport, otherwise the final
+        // fit would snap the view to a different size again.
         if (aspectRatio < 1.0F) {
-            diff = sphere.getRadius() * 2 - height * aspectRatio;
+            diff = radius * 2 / double(aspectRatio) - double(height);
         }
         else {
-            diff = sphere.getRadius() * 2 - height;
+            diff = radius * 2 - double(height);
         }
-        pos = (box.getCenter() - direction * sphere.getRadius());
+        pos = center - dir * radius;
     }
     else if (cam->isOfType(SoPerspectiveCamera::getClassTypeId())) {
         // NOLINTBEGIN
-        float movelength = sphere.getRadius()
-            / float(tan(static_cast<SoPerspectiveCamera*>(cam)->heightAngle.getValue() / 2.0));
+        const double aspectradius =
+            radius / (aspectRatio < 1.0F ? double(aspectRatio) : 1.0);
+        double movelength = aspectradius
+            / tan(static_cast<SoPerspectiveCamera*>(cam)->heightAngle.getValue() / 2.0);
         // NOLINTEND
-        pos = box.getCenter() - direction * movelength;
+        pos = center - dir * movelength;
     }
 
     QEventLoop loop;
@@ -4480,11 +4676,11 @@ void View3DInventorViewer::animatedViewAll(const SbBox3f& box, int steps, int ms
         float par = float(i) / float(steps);
 
         if (isOrthographic) {
-            float camHeight = height + diff * par;
+            float camHeight = float(double(height) + diff * double(par));
             static_cast<SoOrthographicCamera*>(cam)->height.setValue(camHeight);  // NOLINT
         }
 
-        SbVec3f curpos = campos * (1.0F - par) + pos * par;
+        SbVec3d curpos = campos * (1.0 - double(par)) + pos * double(par);
         cam->position.setValue(curpos);
         timer.start(std::clamp<int>(ms, 0, 5000));  // NOLINT
         loop.exec(QEventLoop::ExcludeUserInputEvents);
@@ -4539,10 +4735,15 @@ void View3DInventorViewer::viewHome()
 
 void View3DInventorViewer::viewAll()
 {
-    SbBox3f box;
-    if (!getSceneBoundBox(box)) {
+    // Keep the scene bounding box in double precision all the way to the
+    // camera: converting it to SbBox3f would collapse boxes smaller than
+    // the float32 ULP of the absolute coordinates (64 mm at 1e9 mm).
+    Base::BoundBox3d fcbox;
+    if (!getSceneBoundBox(fcbox)) {
         return;
     }
+    const SbBox3d box(SbVec3d(fcbox.MinX, fcbox.MinY, fcbox.MinZ),
+                      SbVec3d(fcbox.MaxX, fcbox.MaxY, fcbox.MaxZ));
 
     // Set the height angle to 45 deg
     SoCamera* cam = this->getSoRenderManager()->getCamera();
@@ -4551,9 +4752,8 @@ void View3DInventorViewer::viewAll()
         static_cast<SoPerspectiveCamera*>(cam)->heightAngle = (float)(M_PI / 4.0);
     }
 
-    if (isAnimationEnabled()) {
-        animatedViewAll(box, 10, 20);
-    }
+    // viewBoundBox() below runs the fit animation itself (targeted at the
+    // quantized box), so do not animate to the raw box here first.
 
     viewBoundBox(box);
 }
@@ -4570,24 +4770,23 @@ void View3DInventorViewer::viewAll(float factor)
     }
 
     if (factor != 1.0F) {
-        SbBox3f box;
-        if (!getSceneBoundBox(box)) {
+        Base::BoundBox3d fcbox;
+        if (!getSceneBoundBox(fcbox)) {
             return;
         }
 
-        float dx, dy, dz;
-        box.getSize(dx, dy, dz);
+        const Base::Vector3d center = fcbox.GetCenter();
+        const double dx = fcbox.LengthX();
+        const double dy = fcbox.LengthY();
+        const double dz = fcbox.LengthZ();
 
-        float x, y, z;
-        box.getCenter().getValue(x, y, z);
-
-        box.setBounds(
-            x - (dx / 2.0f) * factor,
-            y - (dy / 2.0f) * factor,
-            z - (dz / 2.0f) * factor,
-            x + (dx / 2.0f) * factor,
-            y + (dy / 2.0f) * factor,
-            z + (dz / 2.0f) * factor
+        const SbBox3d box(
+            SbVec3d(center.x - (dx / 2.0) * double(factor),
+                    center.y - (dy / 2.0) * double(factor),
+                    center.z - (dz / 2.0) * double(factor)),
+            SbVec3d(center.x + (dx / 2.0) * double(factor),
+                    center.y + (dy / 2.0) * double(factor),
+                    center.z + (dz / 2.0) * double(factor))
         );
 
         viewBoundBox(box);
@@ -4663,55 +4862,56 @@ void View3DInventorViewer::viewObjects(const std::vector<App::SubObjectT>& objs,
     }
 
     if (bbox.IsValid()) {
-        SbBox3f box(bbox.MinX, bbox.MinY, bbox.MinZ, bbox.MaxX, bbox.MaxY, bbox.MaxZ);
+        // Double precision: a float32 box would collapse sub-ULP geometry
+        // (the float32 ULP is 64 mm at 1e9 mm coordinates).
+        SbBox3d box(SbVec3d(bbox.MinX, bbox.MinY, bbox.MinZ),
+                    SbVec3d(bbox.MaxX, bbox.MaxY, bbox.MaxZ));
         if (extend) {  // whether to extend the current view volume to include the objects
-            float vx, vy, vz;
-            SbVec3f vcenter = vv.getProjectionPoint()
-                + vv.getProjectionDirection() * (vv.getDepth() * 0.5 + vv.getNearDist());
-            vcenter.getValue(vx, vy, vz);
+            const SbVec3f vcenterf = vv.getProjectionPoint()
+                + vv.getProjectionDirection() * (vv.getDepth() * 0.5f + vv.getNearDist());
+            const double vx = vcenterf[0];
+            const double vy = vcenterf[1];
+            const double vz = vcenterf[2];
 
-            float radius = std::max(vv.getWidth(), vv.getHeight()) * 0.5f;
+            const double radius = double(std::max(vv.getWidth(), vv.getHeight())) * 0.5;
 
             // A rough estimation of the view bounding box. Note that
             // SoCamera::viewBoundingBox() is not accurate as well. It uses a
             // sphere to surround the bounding box for easy calculation.
-            SbBox3f vbox(vx - radius, vy - radius, vz - radius, vx + radius, vy + radius, vz + radius);
+            double minx = vx - radius;
+            double miny = vy - radius;
+            double minz = vz - radius;
+            double maxx = vx + radius;
+            double maxy = vy + radius;
+            double maxz = vz + radius;
+
+            double bminx, bminy, bminz, bmaxx, bmaxy, bmaxz;
+            box.getBounds(bminx, bminy, bminz, bmaxx, bmaxy, bmaxz);
 
             // extend the view box to include the selection
-            vbox.extendBy(box);
+            minx = std::min(minx, bminx);
+            miny = std::min(miny, bminy);
+            minz = std::min(minz, bminz);
+            maxx = std::max(maxx, bmaxx);
+            maxy = std::max(maxy, bmaxy);
+            maxz = std::max(maxz, bmaxz);
 
             // obtain the entire scene bounding box
-            SbBox3f scenebox;
-            getSceneBoundBox(scenebox);
+            Base::BoundBox3d scenebox;
+            if (getSceneBoundBox(scenebox)) {
+                // extend to include the selection, just to be sure
+                scenebox.Add(Base::BoundBox3d(bminx, bminy, bminz, bmaxx, bmaxy, bmaxz));
 
-            // extend to include the selection, just to be sure
-            scenebox.extendBy(box);
+                // clip the extended current view box to the scene box
+                minx = std::max(minx, scenebox.MinX);
+                miny = std::max(miny, scenebox.MinY);
+                minz = std::max(minz, scenebox.MinZ);
+                maxx = std::min(maxx, scenebox.MaxX);
+                maxy = std::min(maxy, scenebox.MaxY);
+                maxz = std::min(maxz, scenebox.MaxZ);
 
-            float minx, miny, minz, maxx, maxy, maxz;
-            vbox.getBounds(minx, miny, minz, maxx, maxy, maxz);
-
-            // clip the extended current view box to the scene box
-            float minx2, miny2, minz2, maxx2, maxy2, maxz2;
-            scenebox.getBounds(minx2, miny2, minz2, maxx2, maxy2, maxz2);
-            if (minx < minx2) {
-                minx = minx2;
+                box = SbBox3d(SbVec3d(minx, miny, minz), SbVec3d(maxx, maxy, maxz));
             }
-            if (miny < miny2) {
-                miny = miny2;
-            }
-            if (minz < minz2) {
-                minz = minz2;
-            }
-            if (maxx > maxx2) {
-                maxx = maxx2;
-            }
-            if (maxy > maxy2) {
-                maxy = maxy2;
-            }
-            if (maxz > maxz2) {
-                maxz = maxz2;
-            }
-            box.setBounds(minx, miny, minz, maxx, maxy, maxz);
         }
         viewBoundBox(box);
     }
@@ -4923,13 +5123,46 @@ void View3DInventorViewer::alignToSelection()
 
 void View3DInventorViewer::viewBoundBox(const SbBox3f& box)
 {
-    if (isAnimationEnabled()) {
-        animatedViewAll(box, 10, 20);
-    }
+    float minx, miny, minz, maxx, maxy, maxz;
+    box.getBounds(minx, miny, minz, maxx, maxy, maxz);
+    viewBoundBox(SbBox3d(SbVec3d(minx, miny, minz), SbVec3d(maxx, maxy, maxz)));
+}
 
+void View3DInventorViewer::viewBoundBox(const SbBox3d& box)
+{
     SoCamera* cam = getSoRenderManager()->getCamera();
     if (!cam) {
         return;
+    }
+
+    // A box without any extent at all (a point) yields a zero radius bounding
+    // sphere, so viewBoundingBox() would collapse the view volume onto a single
+    // millimetre fraction -- or push it to infinity through the division by the
+    // resulting zero size.  Some screen space annotations measure exactly such a
+    // box, so leave the view alone instead of destroying it.
+    if (box.isEmpty()) {
+        return;
+    }
+    {
+        double minx, miny, minz, maxx, maxy, maxz;
+        box.getBounds(minx, miny, minz, maxx, maxy, maxz);
+        if (!(std::isfinite(minx) && std::isfinite(miny) && std::isfinite(minz)
+              && std::isfinite(maxx) && std::isfinite(maxy) && std::isfinite(maxz))) {
+            return;
+        }
+        if (maxx <= minx && maxy <= miny && maxz <= minz) {
+            return;
+        }
+    }
+
+    // An in-flight orientation animation (e.g. ViewFront followed quickly by
+    // a fit) keeps repositioning the camera around its stale rotation center
+    // and shifting the near/far planes on every tick; it would clobber the
+    // pose this function is about to finalize and leave the camera millions
+    // of millimetres away from the scene.  Snap it to its final pose first;
+    // the fit below then owns the camera state.
+    if (isAnimating()) {
+        finishAnimating();
     }
 
     float aspectratio = getSoRenderManager()->getViewportRegion().getViewportAspectRatio();
@@ -4942,7 +5175,66 @@ void View3DInventorViewer::viewBoundBox(const SbBox3f& box)
         default:
             break;
     }
-    cam->viewBoundingBox(box, aspectratio, 1.0);
+    // Frame the raw double box with the plain sphere fit: the size comes
+    // from the object's real extents, exactly like a fit without any large
+    // coordinate handling.  Wrapping the box (outward quantization to the
+    // float32 grid plus a per-axis minimum) made the view volume track the
+    // grid step instead of the object: a few dozen millimetres of line at
+    // 1e9..2e9 mm were framed two to four times larger than needed and
+    // appeared far too small on screen.  Geometry near a frustum plane used
+    // to vanish under such thin views because the float32 bounding box
+    // culling test missed it; that is fixed in SoCullElement instead, so
+    // the tight framing needs no compensation here.
+    double maxabs = 0.0;
+    if (!box.isEmpty()) {
+        double b[6];
+        box.getBounds(b[0], b[1], b[2], b[3], b[4], b[5]);
+        for (double v : b) {
+            maxabs = std::max(maxabs, std::fabs(v));
+        }
+    }
+    const double ulp = (maxabs > 1.0) ? std::ldexp(1.0, std::ilogb(maxabs) - 23) : 0.0;
+
+    // Animate toward the same box the final fit below uses so the view does
+    // not snap to a different size once the animation has finished.
+    if (isAnimationEnabled()) {
+        animatedViewAll(box, 10, 20);
+    }
+
+    cam->viewBoundingBox(box, double(aspectratio), 2.0);
+
+    // viewBoundingBox() at a slack of 1 leaves near/far tangent to the bounding
+    // sphere, and tangent planes clip rendered geometry: a rotation about the
+    // cursor moves every scene point in depth, and with no room left one of the
+    // two planes cuts into the solid.  A slack of 2 keeps both planes a full
+    // radius away from the sphere, which covers that depth swing for any pivot
+    // inside the model - Camera::fitToBox relies on the same property for the
+    // thumbnails.  Slack only feeds near/far: the camera position, height and
+    // focal distance are derived from the sphere itself, so the framing is
+    // unchanged.
+    //
+    // The float32 grid margin below stays on top of it because it also covers
+    // the quantization of the eye-space coordinates, which a slack expressed in
+    // model units does not.  The float32 camera math can put the geometry about
+    // one grid step across a plane, so push both planes out by two grid steps:
+    // fit recomputes them from scratch each time, so this cannot accumulate,
+    // and rotation / zoom preserve the span.  Near the origin the step is ~1e-7
+    // mm and the planes stay effectively where the slack put them.
+    if (ulp > 0.0) {
+        const float margin = static_cast<float>(2.0 * ulp);
+        float nearv = cam->nearDistance.getValue();
+        float farv = cam->farDistance.getValue();
+        if (cam->getTypeId().isDerivedFrom(SoOrthographicCamera::getClassTypeId())) {
+            // Negative near is legal for ortho (Camera::fitToBox uses it) and
+            // is the only way to gain margin on the near side.
+            nearv = std::min(nearv, -margin);
+        }
+        else {
+            nearv = std::max(nearv - margin, farv * 1e-6f);
+        }
+        cam->nearDistance = nearv;
+        cam->farDistance = farv + margin;
+    }
 }
 
 /**
@@ -5064,6 +5356,11 @@ void View3DInventorViewer::startSpinningAnimation(const SbVec3f& axis, float vel
 void View3DInventorViewer::stopAnimating()
 {
     navigation->stopAnimating();
+}
+
+void View3DInventorViewer::finishAnimating()
+{
+    navigation->finishAnimating();
 }
 
 void View3DInventorViewer::setPopupMenuEnabled(bool on)

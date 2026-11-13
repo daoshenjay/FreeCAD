@@ -77,4 +77,7 @@ tsupdate_stdout.log
 /release_build
 /_probe_dir
 /debug.log
+/_probe_sandbox.txt
 /docs/make_build_document_docx.py
+/tests
+/docs

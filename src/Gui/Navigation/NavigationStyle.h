@@ -26,7 +26,7 @@
 
 #include <Inventor/C/basic.h>
 #include <Inventor/SbBox2s.h>
-#include <Inventor/SbPlane.h>
+#include <Inventor/SbDPPlane.h>
 #include <Inventor/SbRotation.h>
 #include <Inventor/SbSphere.h>
 #include <Inventor/SbTime.h>
@@ -208,6 +208,7 @@ public:
 
     void startAnimating(const std::shared_ptr<NavigationAnimation>& animation, bool wait = false) const;
     void stopAnimating() const;
+    void finishAnimating() const;
 
     void setSensitivity(float);
     float getSensitivity() const;
@@ -224,7 +225,19 @@ public:
     void zoomOut();
     void setRotationCenterMode(RotationCenterModes);
     RotationCenterModes getRotationCenterMode() const;
+    void setRotationCenter(const SbVec3d& cnt);
     void setRotationCenter(const SbVec3f& cnt);
+
+    /** Re-measure the double-precision scene bounds and refresh the camera's
+     *  near/far planes.  This is the same update the rotation path performs,
+     *  exposed so that a scene change (for example a primitive being resized)
+     *  can keep the clipping range in sync without waiting for a rotation.
+     *
+     *  With \a expandOnly the current planes are kept and only widened, which
+     *  makes the refresh safe for an automatic trigger: content that is
+     *  already visible is never clipped by the new measurement.
+     */
+    void updateClippingPlanes(SoCamera* camera, bool expandOnly = true);
 
     SoCamera* getCamera() const;
     std::shared_ptr<NavigationAnimation> setCameraOrientation(
@@ -240,6 +253,12 @@ public:
     void reorientCamera(
         SoCamera* camera,
         const SbRotation& rotation,
+        OrientationChangeSource source = OrientationChangeSource::Interactive
+    );
+    void reorientCamera(
+        SoCamera* camera,
+        const SbRotation& rotation,
+        const SbVec3d& rotationCenter,
         OrientationChangeSource source = OrientationChangeSource::Interactive
     );
     void reorientCamera(
@@ -340,7 +359,7 @@ protected:
     void panCamera(
         SoCamera* camera,
         float vpaspect,
-        const SbPlane& panplane,
+        const SbDPPlane& panplane,
         const SbVec2f& previous,
         const SbVec2f& current
     );
@@ -370,9 +389,12 @@ protected:
 private:
     struct OrbitDragState
     {
-        SbVec3f center;
-        float minDistance = 0.0F;
-        float clippingRadius = 0.0F;
+        // Double precision: the orbit anchor must not be quantized to the
+        // float32 grid (64 mm at 1e9 mm absolute coordinates) or the first
+        // drag frame visibly jumps the camera.
+        SbVec3d center;
+        double minDistance = 0.0;
+        double clippingRadius = 0.0;
         float sensitivity = 1.0F;
     };
 
@@ -381,11 +403,13 @@ private:
     void spinSimplifiedInternal(
         const SbVec2f curpos,
         const SbVec2f prevpos,
-        const SbVec3f* rotationCenter
+        const SbVec3d* rotationCenter
     );
     bool getObjectBoundingSphere(SbSphere& sphere) const;
     bool getObjectBoundingBoxCenter(SbVec3f& center) const;
     void applyOrbitDragCameraConstraints(const OrbitDragState& state);
+    void refreshClipDepth();
+    void applyClipDepth(SoCamera* camera, bool expandOnly = false) const;
     bool isDoubleClickCandidate(const SoMouseButtonEvent* event) const;
     void deferMouseDownEvent(const SoMouseButtonEvent* event);
     void clearDeferredMouseDownEvent();
@@ -435,7 +459,7 @@ protected:
     SbVec2f lastmouseposition;
     SbVec2s globalPos;
     SbVec2s localPos;
-    SbPlane panningplane;
+    SbDPPlane panningplane;
     SbTime centerTime;
     SbBool lockrecenter;
     SbBool menuenabled;
@@ -476,10 +500,25 @@ private:
     friend class NavigationAnimator;
 
     SbVec3f rotationCenter;
+    // Double precision copy of rotationCenter.  The orbit anchor is used as an
+    // absolute world position, and at large coordinates (1e9 mm and beyond) the
+    // float32 grid is tens of millimetres wide, so a float32 anchor displaces
+    // the camera by that much every frame and the model drifts out of the view.
+    // The float member stays for the screen space consumers of the anchor.
+    SbVec3d rotationCenterD;
     SbBool rotationCenterFound;
     SbBool rotationCenterIsScenePointAtCursor;
     NavigationStyle::RotationCenterModes rotationCenterMode;
     std::optional<OrbitDragState> orbitDrag;
+    // Double-precision scene bounding sphere, measured from the tight object
+    // bounds.  It is refreshed once per orbit drag (and lazily on the first
+    // interactive rotation) and drives the per-frame near/far update in
+    // reorientCamera().  Coin's automatic near/far update cannot do this at
+    // large absolute coordinates: it measures the scene with a float32
+    // bounding box, which collapses there, so it keeps the camera's frozen
+    // planes while the model swings out of that range.
+    SbVec3d sceneClipCenter;
+    double sceneClipRadius = 0.0;
     float sensitivity;
     SbBool resetcursorpos;
 

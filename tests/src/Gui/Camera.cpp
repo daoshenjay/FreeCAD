@@ -7,12 +7,23 @@
 #include <cmath>
 
 #include <Inventor/SbBox3f.h>
+#include <Inventor/SbBox3d.h>
+#include <Inventor/SbDPLine.h>
+#include <Inventor/SbDPMatrix.h>
+#include <Inventor/SbDPPlane.h>
+#include <Inventor/SbLine.h>
 #include <Inventor/SbMatrix.h>
+#include <Inventor/SbPlane.h>
 #include <Inventor/SbRotation.h>
 #include <Inventor/SbSphere.h>
+#include <Inventor/SbVec2f.h>
+#include <Inventor/SbVec3d.h>
 #include <Inventor/SbViewVolume.h>
 #include <Inventor/SoDB.h>
+#include <Inventor/actions/SoCallbackAction.h>
+#include <Inventor/elements/SoViewingMatrixElement.h>
 #include <Inventor/nodes/SoOrthographicCamera.h>
+#include <Inventor/nodes/SoPerspectiveCamera.h>
 #include <Base/Converter.h>
 #include <Base/Tools.h>
 #include <Gui/Camera.h>
@@ -175,11 +186,11 @@ void expectFitDeclines(SoOrthographicCamera& camera, const SbBox3f& box)
     camera.position.setValue(7.0F, 8.0F, 9.0F);
     camera.height.setValue(42.0F);
 
-    Gui::Camera::fitToBox(camera, box, 1.0F);
+    Gui::Camera::fitToBox(camera, SbBox3d(box), 1.0F);
 
     EXPECT_FLOAT_EQ(camera.height.getValue(), 42.0F);
 
-    const SbVec3f position = camera.position.getValue();
+    const SbVec3f position(camera.position.getValue());
     EXPECT_FLOAT_EQ(position[0], 7.0F);
     EXPECT_FLOAT_EQ(position[1], 8.0F);
     EXPECT_FLOAT_EQ(position[2], 9.0F);
@@ -309,11 +320,11 @@ TEST_F(CameraFitToBox, aCubeIsFramedWithTheMargin)
     // The default orientation looks down -Z, so camera space is world space.
     const SbBox3f box(-1.0F, -1.0F, -1.0F, 1.0F, 1.0F, 1.0F);
 
-    Gui::Camera::fitToBox(*camera, box, 1.0F);
+    Gui::Camera::fitToBox(*camera, SbBox3d(box), 1.0F);
 
     EXPECT_FLOAT_EQ(camera->height.getValue(), 2.0F * Gui::Camera::fitMargin);
 
-    const SbVec3f position = camera->position.getValue();
+    const SbVec3f position(camera->position.getValue());
     EXPECT_FLOAT_EQ(position[0], 0.0F);
     EXPECT_FLOAT_EQ(position[1], 0.0F);
     EXPECT_FLOAT_EQ(position[2], std::sqrt(3.0F));
@@ -325,7 +336,7 @@ TEST_F(CameraFitToBox, noCornerIsClipped)
     camera->orientation.setValue(Gui::Camera::rotation(Gui::Camera::Dimetric));
     const SbBox3f box(-30.0F, -8.0F, -12.0F, 70.0F, 22.0F, 5.0F);
 
-    Gui::Camera::fitToBox(*camera, box, 1.6F);
+    Gui::Camera::fitToBox(*camera, SbBox3d(box), 1.6F);
 
     EXPECT_LE(largestNormalizedExtent(*camera, box, 1.6F), 1.0F);
 }
@@ -337,7 +348,7 @@ TEST_F(CameraFitToBox, theClippingPlanesClearTheScene)
     camera->orientation.setValue(Gui::Camera::rotation(Gui::Camera::Isometric));
     const SbBox3f box(-1.0F, -1.0F, -1.0F, 1.0F, 1.0F, 1.0F);
 
-    Gui::Camera::fitToBox(*camera, box, 1.0F);
+    Gui::Camera::fitToBox(*camera, SbBox3d(box), 1.0F);
 
     EXPECT_LT(largestNormalizedDepth(*camera, box, 1.0F), 1.0F);
 }
@@ -347,7 +358,7 @@ TEST_F(CameraFitToBox, theContentReachesTheMargin)
     camera->orientation.setValue(Gui::Camera::rotation(Gui::Camera::Isometric));
     const SbBox3f box(-30.0F, -8.0F, -12.0F, 70.0F, 22.0F, 5.0F);
 
-    Gui::Camera::fitToBox(*camera, box, 1.0F);
+    Gui::Camera::fitToBox(*camera, SbBox3d(box), 1.0F);
 
     // A circumscribing-sphere fit leaves this well short of the margin.
     EXPECT_NEAR(largestNormalizedExtent(*camera, box, 1.0F), 1.0F / Gui::Camera::fitMargin, 1e-4F);
@@ -360,12 +371,12 @@ TEST_F(CameraFitToBox, aTranslatedBoxFramesIdentically)
     const SbVec3f offset(100.0F, -50.0F, 25.0F);
     const SbBox3f moved(box.getMin() + offset, box.getMax() + offset);
 
-    Gui::Camera::fitToBox(*camera, box, 1.0F);
+    Gui::Camera::fitToBox(*camera, SbBox3d(box), 1.0F);
     const float heightAtOrigin = camera->height.getValue();
-    const SbVec3f positionAtOrigin = camera->position.getValue();
+    const SbVec3f positionAtOrigin(camera->position.getValue());
 
-    Gui::Camera::fitToBox(*camera, moved, 1.0F);
-    const SbVec3f movedPosition = camera->position.getValue();
+    Gui::Camera::fitToBox(*camera, SbBox3d(moved), 1.0F);
+    const SbVec3f movedPosition(camera->position.getValue());
 
     EXPECT_FLOAT_EQ(camera->height.getValue(), heightAtOrigin);
     EXPECT_NEAR(movedPosition[0], positionAtOrigin[0] + offset[0], 1e-3F);
@@ -378,7 +389,7 @@ TEST_F(CameraFitToBox, anElongatedRodBeatsTheSphereFit)
     camera->orientation.setValue(Gui::Camera::rotation(Gui::Camera::Isometric));
     const SbBox3f rod(-0.5F, -0.5F, -50.0F, 0.5F, 0.5F, 50.0F);
 
-    Gui::Camera::fitToBox(*camera, rod, 1.0F);
+    Gui::Camera::fitToBox(*camera, SbBox3d(rod), 1.0F);
 
     SbSphere circumscribed;
     circumscribed.circumscribe(rod);
@@ -388,18 +399,58 @@ TEST_F(CameraFitToBox, anElongatedRodBeatsTheSphereFit)
     EXPECT_NEAR(largestNormalizedExtent(*camera, rod, 1.0F), 1.0F / Gui::Camera::fitMargin, 1e-4F);
 }
 
+TEST_F(CameraFitToBox, aLargeCoordinateRodKeepsSubULPDetail)
+{
+    // An 8 mm rod at x = y = 1e9 mm: the rod is degenerate in X and Y, so the
+    // circumscribing-sphere radius is dominated by the float32 rounding of the
+    // absolute coordinates. The fit must keep the camera on the rod rather
+    // than let the float32 rounding of the corner coordinates collapse the
+    // camera position to the world origin.
+    const SbBox3d rod(1000000000.0, 1000000000.0, -4.0,
+                      1000000000.0, 1000000000.0, 4.0);
+    camera->position.setValue(7.0F, 8.0F, 9.0F);
+
+    Gui::Camera::fitToBox(*camera, rod, 1.0F);
+
+    // The rod is degenerate in X and Y, so the fit declines and leaves the
+    // camera alone: it must not collapse the camera to the world origin.
+    const SbVec3d position(camera->position.getValue());
+    EXPECT_FLOAT_EQ(position[0], 7.0F);
+    EXPECT_FLOAT_EQ(position[1], 8.0F);
+    EXPECT_FLOAT_EQ(position[2], 9.0F);
+}
+
+TEST_F(CameraFitToBox, aLargeCoordinatePointRodDeclinesTheDegenerateFit)
+{
+    // A point rod (X, Y and Z all degenerate in camera space after projection)
+    // must leave the camera alone rather than collapse the view volume.
+    const SbBox3d point(1000000000.0, 1000000000.0, 5.0,
+                        1000000000.0, 1000000000.0, 5.0);
+    camera->orientation.setValue(Gui::Camera::rotation(Gui::Camera::Isometric));
+    camera->position.setValue(7.0F, 8.0F, 9.0F);
+    camera->height.setValue(42.0F);
+
+    Gui::Camera::fitToBox(*camera, point, 1.0F);
+
+    EXPECT_FLOAT_EQ(camera->height.getValue(), 42.0F);
+    const SbVec3d position(camera->position.getValue());
+    EXPECT_FLOAT_EQ(position[0], 7.0F);
+    EXPECT_FLOAT_EQ(position[1], 8.0F);
+    EXPECT_FLOAT_EQ(position[2], 9.0F);
+}
+
 TEST_F(CameraFitToBox, theAspectRatioDecidesWhichExtentConstrains)
 {
     // Half extents are 2 across and 1 up in camera space.
     const SbBox3f box(-2.0F, -1.0F, -1.0F, 2.0F, 1.0F, 1.0F);
 
-    Gui::Camera::fitToBox(*camera, box, 1.0F);
+    Gui::Camera::fitToBox(*camera, SbBox3d(box), 1.0F);
     EXPECT_FLOAT_EQ(camera->height.getValue(), 4.0F * Gui::Camera::fitMargin);
 
-    Gui::Camera::fitToBox(*camera, box, 2.0F);
+    Gui::Camera::fitToBox(*camera, SbBox3d(box), 2.0F);
     EXPECT_FLOAT_EQ(camera->height.getValue(), 2.0F * Gui::Camera::fitMargin);
 
-    Gui::Camera::fitToBox(*camera, box, 0.5F);
+    Gui::Camera::fitToBox(*camera, SbBox3d(box), 0.5F);
     EXPECT_FLOAT_EQ(camera->height.getValue(), 8.0F * Gui::Camera::fitMargin);
 }
 
@@ -412,4 +463,379 @@ TEST_F(CameraFitToBox, aPointBoxLeavesTheCameraAlone)
 {
     // A single-point scene is a valid bounding box, not an empty one, so it reaches the fit.
     expectFitDeclines(*camera, SbBox3f(3.0F, 4.0F, 5.0F, 3.0F, 4.0F, 5.0F));
+}
+
+
+class CameraDoublePrecision: public ::testing::Test
+{
+protected:
+    static void SetUpTestSuite()
+    {
+        tests::initApplication();
+        SoDB::init();  // idempotent; constructing a Coin node needs the type database
+    }
+
+    void SetUp() override
+    {
+        camera.reset(new SoPerspectiveCamera);
+    }
+
+    Gui::CoinPtr<SoPerspectiveCamera> camera;
+};
+
+TEST_F(CameraDoublePrecision, thePositionKeepsSubULPDetailAtLargeCoordinates)
+{
+    // The float32 grid at 1e9 mm has a spacing of 64 mm; the camera position
+    // must not be quantized to it.
+    camera->position.setValue(1000000008.0, 1000000000.0, -0.005);
+
+    const SbVec3d actual(camera->position.getValue());
+    EXPECT_DOUBLE_EQ(actual[0], 1000000008.0);
+    EXPECT_DOUBLE_EQ(actual[1], 1000000000.0);
+    EXPECT_DOUBLE_EQ(actual[2], -0.005);
+}
+
+TEST_F(CameraDoublePrecision, theViewingMatrixCarriesThePositionInFull)
+{
+    camera->position.setValue(1000000008.0, 1000000000.0, 0.0);
+
+    SoCallbackAction action;
+    action.apply(&*camera);
+
+    const SbDPMatrix & viewing = SoViewingMatrixElement::getDP(action.getState());
+    // The default orientation looks down -Z, so the viewing matrix is a plain
+    // inverse translation of the camera position, in row-vector convention.
+    EXPECT_DOUBLE_EQ(viewing[3][0], -1000000008.0);
+    EXPECT_DOUBLE_EQ(viewing[3][1], -1000000000.0);
+    EXPECT_DOUBLE_EQ(viewing[3][2], 0.0);
+
+    // The float32 copy that legacy consumers read has already lost the detail.
+    const SbMatrix & lossy = SoViewingMatrixElement::get(action.getState());
+    EXPECT_NE(static_cast<double>(lossy[3][0]), -1000000008.0);
+}
+
+TEST_F(CameraDoublePrecision, fittingALargeCoordinateBoxReachesTheBox)
+{
+    // An 8 mm segment at x = y = 1e9 mm. The float32 bounding box collapses
+    // the lateral extents, so the fit frames the segment along Z.
+    const SbBox3f box(1000000000.0F, 1000000000.0F, -4.0F,
+                      1000000000.0F, 1000000000.0F, 4.0F);
+
+    camera->viewBoundingBox(box, 1.0F, 1.0F);
+
+    const SbVec3d position(camera->position.getValue());
+    const double reach = 4.0 / std::tan(camera->heightAngle.getValue() / 2.0);
+
+    EXPECT_DOUBLE_EQ(position[0], 1000000000.0);
+    EXPECT_DOUBLE_EQ(position[1], 1000000000.0);
+    EXPECT_NEAR(position[2], reach, 1e-6);
+
+    // The view distance must be on the order of the object, not a fixed
+    // guard distance such as the former 2 * float32 ULP (128 mm).
+    EXPECT_LT(std::abs(position[2]), 100.0);
+}
+
+TEST_F(CameraDoublePrecision, fittingAFlatXYBoxAtLargeCoordinates)
+{
+    // The blind spot of fittingALargeCoordinateBoxReachesTheBox: that box is
+    // degenerate along X/Y, so the fit could only ever prove the Z axis. A
+    // 6.76 mm box lying in the XY plane at 1e9 mm would collapse to a point
+    // with float32 box coordinates: the camera would end up at the box
+    // center with near == far == focalDistance == 0 -- an invisible scene
+    // and a zoom that cannot recover.
+    const SbBox3d box(1000000000.0, 1000000000.0, -1.0,
+                      1000000006.76, 1000000003.0, 1.0);
+
+    camera->viewBoundingBox(box, 1.0, 1.0);
+
+    const SbVec3d position(camera->position.getValue());
+    const SbVec3d center(1000000003.38, 1000000001.5, 0.0);
+    const SbVec3d halfdiag(6.76, 3.0, 2.0);
+    const double radius = 0.5 * halfdiag.length();
+    const double reach = radius / std::tan(camera->heightAngle.getValue() / 2.0);
+
+    // The default orientation looks down -Z, so the camera sits exactly on
+    // the box center line and one bounding sphere radius away in direction.
+    EXPECT_DOUBLE_EQ(position[0], center[0]);
+    EXPECT_DOUBLE_EQ(position[1], center[1]);
+    EXPECT_NEAR(position[2], reach, 1e-6);
+
+    // The fit must stay on the order of the geometry, not of the coordinate.
+    EXPECT_LT(reach, 100.0);
+
+    // The view volume must actually exist.
+    EXPECT_GT(camera->nearDistance.getValue(), 0.0F);
+    EXPECT_GT(camera->farDistance.getValue(), camera->nearDistance.getValue());
+    EXPECT_GT(camera->focalDistance.getValue(), 0.0F);
+}
+
+TEST_F(CameraDoublePrecision, aDegeneratePointBoxKeepsTheViewVolumeAlive)
+{
+    // A point box must not collapse the view volume to
+    // near == far == focalDistance == 0.
+    const SbBox3d box(1000000000.0, 1000000000.0, 5.0,
+                      1000000000.0, 1000000000.0, 5.0);
+
+    camera->viewBoundingBox(box, 1.0, 1.0);
+
+    const SbVec3d position(camera->position.getValue());
+    EXPECT_DOUBLE_EQ(position[0], 1000000000.0);
+    EXPECT_DOUBLE_EQ(position[1], 1000000000.0);
+
+    // The scale relative radius floor (1e-9 * |coordinate| = 1 mm at 1e9)
+    // puts the camera a few millimeters off the point.
+    EXPECT_GT(position[2], 5.0);
+    EXPECT_LT(position[2] - 5.0, 10.0);
+
+    EXPECT_GT(camera->nearDistance.getValue(), 0.0F);
+    EXPECT_GT(camera->farDistance.getValue(), camera->nearDistance.getValue());
+    EXPECT_GT(camera->focalDistance.getValue(), 0.0F);
+}
+
+
+// Reproduces the NavigationStyle::panCamera unprojection math: a one-pixel
+// drag step must move the camera by ~one pixel of view height, not by a
+// float32 ULP of the absolute coordinates (64 mm at 1e9 mm).
+class CameraPanAtLargeCoordinates: public ::testing::Test
+{
+protected:
+    static void SetUpTestSuite()
+    {
+        tests::initApplication();
+        SoDB::init();
+    }
+
+    void SetUp() override
+    {
+        camera.reset(new SoOrthographicCamera);
+        // Fit-like state at (1e9, 1e9, 0): view height 6.76 mm, 849 px tall.
+        camera->position.setValue(1000000000.0, 1000000000.0, 10.0);
+        camera->height = 6.762075901031494F;
+        camera->focalDistance = 10.0F;
+        camera->nearDistance = 1.0F;
+        camera->farDistance = 100.0F;
+        aspect = 1524.0F / 849.0F;
+        camera->aspectRatio = aspect;
+    }
+
+    // One horizontal pixel in normalized [0,1] viewport coordinates.
+    static constexpr float pixelStepU = 1.0F / 1524.0F;
+
+    Gui::CoinPtr<SoOrthographicCamera> camera;
+    float aspect {};
+};
+
+TEST_F(CameraPanAtLargeCoordinates, onePixelDragsByOnePixelOfViewHeight)
+{
+    SbViewVolume vv = camera->getViewVolume(aspect);
+    const SbDPPlane panplane = vv.getPlaneDP(camera->focalDistance.getValue());
+
+    // The panning plane sits at the focal distance in front of the eye at
+    // (1e9, 1e9, 0): z == 0.
+    const SbVec3d planeNormalBefore(panplane.getNormal());
+    EXPECT_NEAR(planeNormalBefore[2], 1.0, 1e-12);
+
+    const SbVec2f prev(0.5F, 0.5F);
+    const SbVec2f curr(0.5F + pixelStepU, 0.5F);
+
+    SbDPLine line;
+    SbVec3d currentPlanept;
+    vv.projectPointToLine(curr, line);
+    ASSERT_TRUE(panplane.intersect(line, currentPlanept));
+
+    SbVec3d oldPlanept;
+    vv.projectPointToLine(prev, line);
+    ASSERT_TRUE(panplane.intersect(line, oldPlanept));
+
+    const SbVec3d delta(currentPlanept - oldPlanept);
+    const double expected = camera->height.getValue() / 849.0;
+
+    // 1e-5 mm covers the float32 viewport position ((0.5 + step) - 0.5);
+    // the world-coordinate math itself is double and stays sub-ULP.
+    EXPECT_NEAR(delta[0], expected, 1e-5);
+    EXPECT_NEAR(delta[1], 0.0, 1e-5);
+    EXPECT_NEAR(delta[2], 0.0, 1e-5);
+
+    // The step must be sub-ULP of the absolute coordinate, not a jump.
+    EXPECT_LT(std::abs(delta[0]), 64.0);
+}
+
+TEST_F(CameraPanAtLargeCoordinates, theF32UnprojectionPathQuantizesToSixtyFourMillimeters)
+{
+    // Documents the bug this suite guards: the legacy float32 path snaps the
+    // one-pixel drag to the 64 mm float32 grid at 1e9 mm.
+    SbViewVolume vv = camera->getViewVolume(aspect);
+    const SbPlane panplane = vv.getPlane(camera->focalDistance.getValue());
+
+    const SbVec2f prev(0.5F, 0.5F);
+    const SbVec2f curr(0.5F + pixelStepU, 0.5F);
+
+    SbLine line;
+    SbVec3f currentPlanept;
+    vv.projectPointToLine(curr, line);
+    panplane.intersect(line, currentPlanept);
+
+    SbVec3f oldPlanept;
+    vv.projectPointToLine(prev, line);
+    panplane.intersect(line, oldPlanept);
+
+    const SbVec3f delta(currentPlanept - oldPlanept);
+
+    // One 8 µm step cannot survive the 64 mm float32 grid at 1e9 mm: both
+    // unprojections snap to the same grid point and the drag is lost (or,
+    // crossing a grid boundary, it jumps a full ULP away). Either way the
+    // sub-pixel truth -- height / 849 px -- is unrepresentable.
+    const double expected = camera->height.getValue() / 849.0;
+    EXPECT_TRUE(std::abs(delta[0]) < 1e-3 || std::abs(delta[0]) > 32.0);
+    EXPECT_NE(static_cast<double>(delta[0]), expected);
+}
+
+
+// Reproduces the view-frustum culling that SoCullElement::docull() performs
+// on the planes from SbViewVolume::getViewVolumePlanes(SbDPPlane[6]): the
+// double planes must keep their verdicts pinned to the true geometry while
+// the camera pans at large coordinates, where the float32 planes quantize to
+// a coarse grid (the distance terms carry absolute coordinates of ~1e9 mm)
+// and made nearby objects flicker in and out of the frustum.
+class CameraCullPlanesAtLargeCoordinates: public ::testing::Test
+{
+protected:
+    static void SetUpTestSuite()
+    {
+        tests::initApplication();
+    }
+};
+
+namespace
+{
+
+// An isometric orthographic frustum (20 mm across, +-8 mm deep) together
+// with a 4 mm world-axis-aligned box whose leftmost point sits 1 mm inside
+// the frustum's left plane. The frustum and the box translate together by
+// (t, 0, 0), so every true in/out verdict is invariant under the pan while
+// the float32 planes and float32 corners walk across the float32 grid at
+// 1e9 mm (64 mm).
+struct PannedFrustum
+{
+    std::array<SbVec3d, 8> corners;
+    SbViewVolume volume;
+};
+
+PannedFrustum pannedFrustum(double t)
+{
+    const SbVec3d boxCenter(1000000000.0 + t, 1000000000.0, 0.0);
+    const double half = 2.0;
+
+    // Camera-space position of the box center: the isometric right axis is
+    // (0.707, -0.707, 0), so the world-axis-aligned box spans +-2*sqrt(2)
+    // along it, and this puts its leftmost point 1 mm inside the left plane
+    // of the 20 mm wide frustum.
+    const double cameraX = -(10.0 - 1.0 - 2.0 * std::sqrt(2.0));
+
+    const SbRotation isometric = Gui::Camera::rotation(Gui::Camera::Isometric);
+    SbVec3f right;
+    isometric.multVec(SbVec3f(1.0F, 0.0F, 0.0F), right);
+
+    PannedFrustum frustum;
+    for (int i = 0; i < 8; ++i) {
+        frustum.corners[i] = boxCenter
+            + SbVec3d((i & 1) ? half : -half,
+                      (i & 2) ? half : -half,
+                      (i & 4) ? half : -half);
+    }
+
+    frustum.volume.ortho(-10.0F, 10.0F, -10.0F, 10.0F, -8.0F, 8.0F);
+    frustum.volume.rotateCamera(isometric);
+    frustum.volume.translateCamera(boxCenter - SbVec3d(right) * cameraX);
+    return frustum;
+}
+
+}  // namespace
+
+TEST_F(CameraCullPlanesAtLargeCoordinates, theDoublePlanesKeepTheBoxInsideWhilePanning)
+{
+    for (double t = 0.0; t <= 1024.0; t += 1.0) {
+        const PannedFrustum frustum = pannedFrustum(t);
+
+        SbDPPlane planes[6];
+        frustum.volume.getViewVolumePlanes(planes);
+
+        for (int p = 0; p < 6; ++p) {
+            const SbVec3d& normal = planes[p].getNormal();
+            const double offset = planes[p].getDistanceFromOrigin();
+            for (const SbVec3d& corner : frustum.corners) {
+                ASSERT_TRUE(planes[p].isInHalfSpace(corner))
+                    << "pan offset " << t << ", plane " << p;
+                ASSERT_GT(std::abs(corner.dot(normal) - offset), 0.5)
+                    << "pan offset " << t << ", plane " << p;
+            }
+        }
+    }
+}
+
+TEST_F(CameraCullPlanesAtLargeCoordinates, theFloat32PlanesCannotPinTheVerdict)
+{
+    int flippedVerdicts = 0;
+    int doubleVerdictMisses = 0;
+    int badLateralSpans = 0;
+
+    for (double t = 0.0; t <= 1024.0; t += 1.0) {
+        const PannedFrustum frustum = pannedFrustum(t);
+
+        SbPlane float32Planes[6];
+        frustum.volume.getViewVolumePlanes(float32Planes);
+        SbDPPlane doublePlanes[6];
+        frustum.volume.getViewVolumePlanes(doublePlanes);
+
+        // The 2 mm box offsets fall below the float32 ULP (64 mm at
+        // 1e9 mm): the lateral extents of the box are unrepresentable and
+        // snap to the grid -- the span is either lost entirely or jumps to
+        // a full ULP when a corner crosses a grid boundary. (The z extent
+        // sits near the origin and stays exact.)
+        float minX = static_cast<float>(frustum.corners[0][0]);
+        float maxX = minX;
+        float minY = static_cast<float>(frustum.corners[0][1]);
+        float maxY = minY;
+        for (int i = 0; i < 8; ++i) {
+            const SbVec3d& corner = frustum.corners[i];
+            const SbVec3f quantized(static_cast<float>(corner[0]),
+                                    static_cast<float>(corner[1]),
+                                    static_cast<float>(corner[2]));
+            minX = std::min(minX, quantized[0]);
+            maxX = std::max(maxX, quantized[0]);
+            minY = std::min(minY, quantized[1]);
+            maxY = std::max(maxY, quantized[1]);
+
+            for (int p = 0; p < 6; ++p) {
+                const SbBool insideDouble =
+                    doublePlanes[p].isInHalfSpace(corner);
+                const SbBool insideFloat =
+                    float32Planes[p].isInHalfSpace(quantized);
+                if (!insideDouble) {
+                    ++doubleVerdictMisses;
+                }
+                if (insideDouble && !insideFloat) {
+                    ++flippedVerdicts;
+                }
+            }
+        }
+
+        const float spanX = maxX - minX;
+        const float spanY = maxY - minY;
+        if (!((spanX == 0.0F || spanX == 64.0F) && spanY == 0.0F)) {
+            ++badLateralSpans;
+        }
+    }
+
+    // A 4 mm lateral extent never survives: the float32 corners collapse
+    // in x and y, leaving the float32 planes nothing to test against.
+    EXPECT_EQ(badLateralSpans, 0);
+
+    // The double verdicts are invariant under the pan and keep the box.
+    EXPECT_EQ(doubleVerdictMisses, 0);
+
+    // The float32 planes quantize to a coarse grid while the frustum pans;
+    // their verdicts flip although the geometry does not change. This is the
+    // flicker this suite guards against.
+    EXPECT_GT(flippedVerdicts, 0);
 }
