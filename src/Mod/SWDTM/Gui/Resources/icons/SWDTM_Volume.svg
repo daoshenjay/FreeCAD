@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SWDTM: 土方计算（地形 vs 设计面，挖/填） -->
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- 设计面（恒定高程 / 另一曲面） -->
+  <line x1="4" y1="42" x2="60" y2="42" stroke="#6b7b8c" stroke-width="2.2" stroke-dasharray="6,3.5"/>
+  <!-- 土方区间（淡填充，示意两曲面之间的体积） -->
+  <path d="M6,30 C14,12 22,12 30,26 C36,36 44,12 58,22 L58,42 L6,42 Z" fill="#9ec1e0" fill-opacity="0.38" stroke="none"/>
+  <!-- 地面剖面 -->
+  <path d="M6,30 C14,12 22,12 30,26 C36,36 44,12 58,22" stroke="#2f5b8f" stroke-width="2.6" fill="none" stroke-linecap="round"/>
+  <!-- 填方（上箭头） -->
+  <path d="M19,39 L19,27" stroke="#3fae2a" stroke-width="2.6" stroke-linecap="round"/>
+  <polygon points="19,19 14.5,28 23.5,28" fill="#3fae2a"/>
+  <!-- 挖方（下箭头） -->
+  <path d="M43,25 L43,38" stroke="#d64541" stroke-width="2.6" stroke-linecap="round"/>
+  <polygon points="43,46 38.5,37 47.5,37" fill="#d64541"/>
+</svg>

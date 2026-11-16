@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SWDTM: DWG 文字/图层 -> 三角网 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- 文字图层：虚线图层框 + 两行文字（少而清晰，小尺寸下也不糊） -->
+  <rect x="4" y="4" width="24" height="17" rx="2" fill="#ffffff" stroke="#6b7b8c" stroke-width="1.8" stroke-dasharray="4,2.5"/>
+  <path d="M9,10 L23,10 M9,15.5 L19,15.5" stroke="#7d8fa1" stroke-width="2.2" stroke-linecap="round"/>
+  <!-- 箭头：图层 -> 地形（头部落在空白处，不压菱形） -->
+  <path d="M22,26 L30,31.4" stroke="#2f5b8f" stroke-width="2.4" stroke-linecap="round"/>
+  <polygon points="37,36 28.4,34.6 32.4,28.6" fill="#2f5b8f"/>
+  <!-- 三角网面（右下，与图层框形成对角构图） -->
+  <polygon points="40,34 58,44 40,54 22,44" fill="#e6eef7" stroke="#2f5b8f" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M40,34 L40,44 M58,44 L40,44 M40,54 L40,44 M22,44 L40,44" stroke="#4a6d8c" stroke-width="1.4" fill="none"/>
+</svg>

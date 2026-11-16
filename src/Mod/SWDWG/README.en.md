@@ -77,6 +77,39 @@ SWDWG.open("a.dwg")                  # create a uniquely-named document and impo
 SWDWG.insert("a.dwg", "docName")     # import into the given / active document
 ```
 
+## Large drawing performance (line group tiling and picking)
+
+<!-- 性能修复 BEGIN (地形图导入后平移/缩放卡死) -->
+Survey drawings can put more than a million edges into a single line group. Line
+groups degrade automatically according to the preferences below; ordinary
+drawings (a few thousand edges per group) are unaffected. The preferences live
+under `User parameter:BaseApp/Preferences/Mod/SWDWG`:
+
+| Key | Default | Effect |
+| --- | --- | --- |
+| `Dir2TileSegments` | 5000 | Above this edge count the geometry is split into spatial tiles around the bounding-box centre; every tile has its own display list and bounding box and is frustum-culled. 0 disables |
+| `Dir2TileMax` | 64 | Maximum number of tiles per axis (grid capped at 64×64) |
+| `Dir2PickBBoxEdges` | 50000 | Above this edge count the group is picked by its bounding box, so hovering no longer intersects every edge. 0 disables |
+| `Dir2DashEdgeCap` | 200000 | Maximum edge count after linetype cutting; above it the raw solid shape is drawn |
+| `Dir2DashOutSegCap` | 2000000 | Maximum segment count estimated before cutting (total length / pattern period); above it cutting is skipped |
+| `Dir2PerfLog` | false | Print edges/tiles/timings for every rebuilt group to the console |
+| `Dir2TextMinPixels` | 3.0 | Text level of detail: glyphs shorter than this many screen pixels are not drawn and come back as soon as the view is zoomed in far enough. 0 disables |
+| `Dir2TextLodMinCount` | 2000 | Documents with fewer text objects than this never apply the text LOD, so ordinary drawings always keep every label |
+
+Why: with one `SoIndexedLineSet` spanning the whole map, every mouse move ran a
+pre-selection ray test against all edges, the single display list could not be
+frustum-culled, and dash cutting could explode a few hundred thousand edges into
+millions of segments. Tiling and bounding-box picking bring all three back to
+interactive cost; the tiled render is pixel-identical to the single-node render.
+
+Coin's `SoAsciiText` additionally costs about 0.7 ms per text per camera frame:
+the survey drawing holds 17438 texts and a single pan took 12 s, independent of
+the line groups (hiding all texts brought the same pan down to 0.02 s). Texts are
+therefore drawn by screen height: at the full-map view those labels are 0.5 px
+tall and are skipped, and they reappear once they reach 3 px, which was verified
+to be pixel-identical to the unrestricted render at every zoom level.
+<!-- 性能修复 END -->
+
 ## Repository layout
 
 ```

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SWDTM: 散点 -> 三角网（新建 DTM） -->
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- 三角网面 -->
+  <polygon points="30,26 50,38 30,50 10,38" fill="#e6eef7" stroke="#2f5b8f" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M30,26 L30,38 M50,38 L30,38 M30,50 L30,38 M10,38 L30,38" stroke="#4a6d8c" stroke-width="1.4" fill="none"/>
+  <!-- 散点（高程点） -->
+  <path d="M18,15 L30,26 M30,12 L30,26 M42,15 L30,26" stroke="#7a8c9c" stroke-width="1.4" fill="none" stroke-dasharray="3,2"/>
+  <circle cx="18" cy="15" r="2.2" fill="#2f5b8f"/>
+  <circle cx="30" cy="12" r="2.2" fill="#2f5b8f"/>
+  <circle cx="42" cy="15" r="2.2" fill="#2f5b8f"/>
+  <!-- 新建 -->
+  <path d="M56,8 L56,20 M50,14 L62,14" stroke="#3fae2a" stroke-width="3.2" stroke-linecap="round"/>
+</svg>

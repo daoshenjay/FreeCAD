@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SWDTM: 合并两块 DTM -->
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- 左块 -->
+  <polygon points="20,14 32,28 20,42 8,28" fill="#e6eef7" stroke="#2f5b8f" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M20,14 L20,28 M32,28 L20,28 M20,42 L20,28 M8,28 L20,28" stroke="#4a6d8c" stroke-width="1.4" fill="none"/>
+  <!-- 右块 -->
+  <polygon points="44,14 56,28 44,42 32,28" fill="#e6eef7" stroke="#2f5b8f" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M44,14 L44,28 M56,28 L44,28 M44,42 L44,28 M32,28 L44,28" stroke="#4a6d8c" stroke-width="1.4" fill="none"/>
+  <!-- 合并：接缝处高亮 + 方向 -->
+  <circle cx="32" cy="28" r="2.8" fill="#3fae2a"/>
+  <path d="M21,7 L37,7" stroke="#3fae2a" stroke-width="2.4" stroke-linecap="round"/>
+  <polygon points="44,7 35,3 35,11" fill="#3fae2a"/>
+</svg>

@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+
+# SWDTM gui init module
+# (c) 2001 Juergen Riegel LGPL
+#
+# ---------------------------------------------------------------------------
+# SWDTM is a *library* module.
+#
+# It deliberately does NOT call Gui.addWorkbench(), so it never appears in the
+# workbench selector, and it ships no menus or toolbars of its own.
+#
+# Importing the Gui extension module here is still required -- it registers
+#   - the commands (SWDTM_CreateDTM, SWDTM_Volume, SWDTM_Merge, ...)
+#   - the view provider and its binding to the App feature
+#     (SWDTM::FeatureDTM -> SWDTMGui::ViewProviderDTM)
+# Without the latter a document containing SWDTM objects cannot be displayed.
+#
+# A consuming workbench picks the commands up through its own
+# setupToolBars() / setupMenuBar(), for example:
+#
+#     class MyWorkbench(Workbench):
+#         def Initialize(self):
+#             import SWDTMGui
+#
+#         def setupToolBars(self):
+#             return self.appendToolbar("DTM", ["SWDTM_CreateDTM", "SWDTM_Volume"])
+#
+#         def setupMenuBar(self):
+#             return self.appendMenu("DTM", ["SWDTM_CreateDTM", "SWDTM_Volume"])
+#
+# The C++ class SWDTMGui::Workbench is still registered by AppSWDTMGui.cpp
+# (SWDTMGui::Workbench::init()), so a consumer may also reuse it via the
+# GetClassName() mechanism if it wants the stock SWDTM layout.
+# ---------------------------------------------------------------------------
+
+import SWDTMGui

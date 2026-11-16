@@ -1,19 +1,27 @@
 #include "PreCompiled.h"
 
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <sstream>
 
+#include <Inventor/SoRenderManager.h>
 #include <Inventor/nodes/SoAsciiText.h>
 #include <Inventor/nodes/SoBaseColor.h>
+#include <Inventor/nodes/SoCamera.h>
 #include <Inventor/nodes/SoCoordinate3.h>
 #include <Inventor/nodes/SoFont.h>
 #include <Inventor/nodes/SoGroup.h>
 #include <Inventor/nodes/SoIndexedLineSet.h>
 #include <Inventor/nodes/SoLightModel.h>
 #include <Inventor/nodes/SoMatrixTransform.h>
+#include <Inventor/nodes/SoOrthographicCamera.h>
+#include <Inventor/nodes/SoPerspectiveCamera.h>
 #include <Inventor/nodes/SoSeparator.h>
+#include <Inventor/nodes/SoSwitch.h>
 #include <Inventor/nodes/SoTransform.h>
+
+#include <QTimer>
 
 #include <App/Application.h>
 #include <App/Document.h>
@@ -22,7 +30,11 @@
 #include <Base/Console.h>
 #include <Base/Parameter.h>
 
+#include <Gui/Application.h>
+#include <Gui/Document.h>
 #include <Gui/Selection/SoFCSelection.h>
+#include <Gui/View3DInventor.h>
+#include <Gui/View3DInventorViewer.h>
 
 #include "ViewProviderDWGText.h"
 #include "../App/DWGText.h"
@@ -61,6 +73,144 @@ bool probeSkipTtfNodes()
     }();
     return skip;
 }
+
+// 性能修复 BEGIN —— 文字分级显示（LOD）
+//! Texts smaller than this many screen pixels are not drawn at all.
+//! Read once from the module preference group (default 3 px, 0 disables).
+double textLodMinPixels()
+{
+    static const double px = []() {
+        const Base::Reference<ParameterGrp> hGrp =
+            App::GetApplication().GetParameterGroupByPath(
+                "User parameter:BaseApp/Preferences/Mod/SWDWG");
+        return hGrp ? hGrp->GetFloat("Dir2TextMinPixels", 3.0) : 3.0;
+    }();
+    return px;
+}
+
+//! Documents with fewer text objects than this keep every label drawn: only
+//! text-heavy drawings pay the 0.7 ms per text per frame, and those are also
+//! the only ones where the LOD can hide something the user wants to read.
+int textLodMinCount()
+{
+    static const int count = []() {
+        const Base::Reference<ParameterGrp> hGrp =
+            App::GetApplication().GetParameterGroupByPath(
+                "User parameter:BaseApp/Preferences/Mod/SWDWG");
+        return hGrp ? hGrp->GetInt("Dir2TextLodMinCount", 2000) : 2000;
+    }();
+    return count;
+}
+
+//! True when the module perf log switch is on (shared with the line groups).
+bool dir2TextLodLog()
+{
+    static const bool on = []() {
+        const Base::Reference<ParameterGrp> hGrp =
+            App::GetApplication().GetParameterGroupByPath(
+                "User parameter:BaseApp/Preferences/Mod/SWDWG");
+        return hGrp ? hGrp->GetBool("Dir2PerfLog", false) : false;
+    }();
+    return on;
+}
+
+//! Re-evaluate the LOD for every text of the active document.
+void refreshTextLod()
+{
+    const double mmPerPixel = ViewProviderDWGText::currentMmPerPixel();
+    if (!(mmPerPixel > 0.0)) {
+        return;
+    }
+    App::Document* adoc = App::GetApplication().getActiveDocument();
+    if (!adoc) {
+        return;
+    }
+    Gui::Document* gdoc = Gui::Application::Instance->getDocument(adoc->getName());
+    if (!gdoc) {
+        return;
+    }
+    const double minPixels = textLodMinPixels();
+    int shown = 0;
+    int hidden = 0;
+    // Count first: small drawings never hide a label, whatever the zoom.
+    int total = 0;
+    for (App::DocumentObject* obj : adoc->getObjects()) {
+        if (obj && obj->isDerivedFrom(DWGText::getClassTypeId())) {
+            ++total;
+        }
+    }
+    const double pixels = (textLodMinCount() > 0 && total < textLodMinCount())
+                              ? 0.0
+                              : minPixels;
+    for (App::DocumentObject* obj : adoc->getObjects()) {
+        if (!obj || !obj->isDerivedFrom(DWGText::getClassTypeId())) {
+            continue;
+        }
+        if (auto* tvp = dynamic_cast<ViewProviderDWGText*>(
+                gdoc->getViewProvider(obj))) {
+            tvp->applyTextLod(mmPerPixel, pixels);
+            if (tvp->isTextLodHidden()) {
+                ++hidden;
+            }
+            else {
+                ++shown;
+            }
+        }
+    }
+    if (dir2TextLodLog()) {
+        Base::Console().message(
+            "[SWDWG] text LOD: {} drawn, {} hidden ({} texts, {:.4f} mm/px, "
+            "min {} px)\n",
+            shown, hidden, total, mmPerPixel, pixels);
+    }
+}
+
+//! 150 ms poll: the active view's world-units-per-pixel only changes when the
+//! user zooms, so the sweep above runs after a ~14 % scale change at most.
+//! The object count is polled as well so a drawing that is still importing
+//! (or that just grew past the text-count threshold) gets re-evaluated.
+void textLodTick()
+{
+    static std::string lastDoc;
+    static double lastMmPerPixel = -1.0;
+    static std::size_t lastObjectCount = 0;
+    App::Document* adoc = App::GetApplication().getActiveDocument();
+    if (!adoc) {
+        lastDoc.clear();
+        lastMmPerPixel = -1.0;
+        lastObjectCount = 0;
+        return;
+    }
+    const double mmPerPixel = ViewProviderDWGText::currentMmPerPixel();
+    if (!(mmPerPixel > 0.0)) {
+        return;
+    }
+    const std::size_t objectCount = adoc->getObjects().size();
+    const bool same = adoc->getName() == lastDoc && lastMmPerPixel > 0.0
+        && objectCount == lastObjectCount
+        && std::fabs(std::log(mmPerPixel / lastMmPerPixel)) < 0.13;
+    if (same) {
+        return;
+    }
+    lastDoc = adoc->getName();
+    lastMmPerPixel = mmPerPixel;
+    lastObjectCount = objectCount;
+    refreshTextLod();
+}
+
+//! Start the shared LOD timer once, on the first text view provider.
+void ensureTextLodTimer()
+{
+    static QTimer* timer = nullptr;
+    if (timer || !(textLodMinPixels() > 0.0)) {
+        return;
+    }
+    timer = new QTimer();
+    timer->setInterval(150);
+    QObject::connect(timer, &QTimer::timeout, &textLodTick);
+    timer->start();
+}
+// 性能修复 END
 
 //! True when the text is actually stroked by the .shx engine (some .shx font
 //! file was located), as opposed to the TrueType / SoAsciiText fallback.
@@ -222,7 +372,17 @@ void ViewProviderDWGText::attach(App::DocumentObject* f)
     textsep->addChild(pTransform);
     textsep->addChild(pColor);
     textsep->addChild(pFont);
-    textsep->addChild(pLineGroup);
+    // 性能修复 BEGIN —— LOD 开关包住字形：whichChild=SO_SWITCH_NONE 时
+    // 整段文字不进入渲染（Coin 的 SoAsciiText 每个文字每帧约 0.7 ms，
+    // 地形图 17438 个文字光平移每帧就要 12 s）。
+    if (!pTextSwitch) {
+        pTextSwitch = new SoSwitch();
+        pTextSwitch->whichChild = 0;
+        pTextSwitch->addChild(pLineGroup);
+    }
+    textsep->addChild(pTextSwitch);
+    ensureTextLodTimer();
+    // 性能修复 END
 
     // ★ 强制开启渲染缓存（与 Infra3D_Roadway ViewProviderHorizontalAlignment 的
     //    SoAnnotation 标注层同一策略）：
@@ -467,7 +627,80 @@ void ViewProviderDWGText::rebuildLines()
     }
     updateScale();
     updateShear();
+    // 性能修复 BEGIN —— 分级显示由 textLodTick() 统一驱动（它知道文档里
+    // 有多少文字，小图纸永远不隐藏），这里不再单独切换。
+    // 性能修复 END
 }
+
+// 性能修复 BEGIN —— 文字分级显示（LOD）实现
+void ViewProviderDWGText::applyTextLod(double mmPerPixel, double minPixels)
+{
+    if (!pTextSwitch) {
+        return;
+    }
+    bool show = true;
+    if (minPixels > 0.0 && mmPerPixel > 0.0) {
+        const double height = pFont ? (double)pFont->size.getValue() : 0.0;
+        if (height > 0.0) {
+            show = (height / mmPerPixel) >= minPixels;
+        }
+    }
+    // SO_SWITCH_NONE is a plain macro ((-1) in SoSwitch.h), not a scoped enum.
+    const int want = show ? 0 : SO_SWITCH_NONE;
+    if (pTextSwitch->whichChild.getValue() != want) {
+        pTextSwitch->whichChild.setValue(want);
+    }
+}
+
+bool ViewProviderDWGText::isTextLodHidden() const
+{
+    return pTextSwitch && pTextSwitch->whichChild.getValue() == SO_SWITCH_NONE;
+}
+
+double ViewProviderDWGText::currentMmPerPixel()
+{
+    App::Document* adoc = App::GetApplication().getActiveDocument();
+    if (!adoc) {
+        return 0.0;
+    }
+    Gui::Document* gdoc = Gui::Application::Instance->getDocument(adoc->getName());
+    if (!gdoc) {
+        return 0.0;
+    }
+    auto* view = dynamic_cast<Gui::View3DInventor*>(gdoc->getActiveView());
+    if (!view) {
+        return 0.0;
+    }
+    Gui::View3DInventorViewer* viewer = view->getViewer();
+    if (!viewer) {
+        return 0.0;
+    }
+    SoRenderManager* manager = viewer->getSoRenderManager();
+    if (!manager) {
+        return 0.0;
+    }
+    SoCamera* camera = manager->getCamera();
+    if (!camera) {
+        return 0.0;
+    }
+    const SbVec2s size = manager->getViewportRegion().getViewportSizePixels();
+    const double pxHeight = (double)size[1];
+    if (pxHeight < 2.0) {
+        return 0.0;
+    }
+    if (camera->isOfType(SoOrthographicCamera::getClassTypeId())) {
+        auto* ortho = static_cast<SoOrthographicCamera*>(camera);
+        return (double)ortho->height.getValue() / pxHeight;
+    }
+    if (camera->isOfType(SoPerspectiveCamera::getClassTypeId())) {
+        auto* persp = static_cast<SoPerspectiveCamera*>(camera);
+        const double distance = (double)persp->focalDistance.getValue();
+        const double angle = (double)persp->heightAngle.getValue();
+        return 2.0 * distance * std::tan(0.5 * angle) / pxHeight;
+    }
+    return 0.0;
+}
+// 性能修复 END
 
 bool ViewProviderDWGText::addShxLine(const std::string& line,
                                      SoTransform* lineOff, SoGroup* group)

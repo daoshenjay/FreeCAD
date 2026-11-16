@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SWDTM: 内置示例/自检（跑一遍算法库自带算例） -->
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- 三角网面 -->
+  <polygon points="28,22 48,34 28,46 8,34" fill="#e6eef7" stroke="#2f5b8f" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M28,22 L28,34 M48,34 L28,34 M28,46 L28,34 M8,34 L28,34" stroke="#4a6d8c" stroke-width="1.4" fill="none"/>
+  <circle cx="28" cy="22" r="1.7" fill="#2f5b8f"/>
+  <circle cx="48" cy="34" r="1.7" fill="#2f5b8f"/>
+  <circle cx="28" cy="46" r="1.7" fill="#2f5b8f"/>
+  <circle cx="8" cy="34" r="1.7" fill="#2f5b8f"/>
+  <!-- 运行 -->
+  <polygon points="48,10 60,18 48,26" fill="#4cc23a" stroke="#2f7d22" stroke-width="1.6" stroke-linejoin="round"/>
+</svg>

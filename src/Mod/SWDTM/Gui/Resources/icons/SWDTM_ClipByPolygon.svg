@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SWDTM: 裁剪到多边形（范围外丢弃） -->
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- 原始范围（虚线，超出画布 => 被裁掉） -->
+  <polygon points="32,-6 70,30 32,66 -6,30" fill="#eef2f6" stroke="#8a97a3" stroke-width="2" stroke-dasharray="7,4" stroke-linejoin="round"/>
+  <!-- 保留范围（黄） -->
+  <polygon points="32,9 52,24 45,48 19,48 12,24" fill="#fff2c4" stroke="#e0a800" stroke-width="2.6" stroke-linejoin="round"/>
+  <!-- 保留区内的三角网 -->
+  <path d="M32,9 L32,30 M52,24 L32,30 M45,48 L32,30 M19,48 L32,30 M12,24 L32,30" stroke="#4a6d8c" stroke-width="1.4" fill="none"/>
+</svg>

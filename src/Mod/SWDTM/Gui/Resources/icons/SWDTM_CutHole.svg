@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SWDTM: 按多边形挖孔（孔洞用红虚线，与 3D 视图的 void 边界一致） -->
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- 三角网面 -->
+  <polygon points="32,14 54,30 32,46 10,30" fill="#e6eef7" stroke="#2f5b8f" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M32,14 L32,30 M54,30 L32,30 M32,46 L32,30 M10,30 L32,30" stroke="#4a6d8c" stroke-width="1.4" fill="none"/>
+  <!-- 挖空的孔洞 -->
+  <polygon points="32,20 43,27 39,39 25,39 21,27" fill="#fdecea" stroke="#d64541" stroke-width="2" stroke-dasharray="5,3" stroke-linejoin="round"/>
+</svg>

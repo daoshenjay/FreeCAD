@@ -15,6 +15,7 @@ class SoIndexedFaceSet;
 class SoTransform;
 class SoMatrixTransform;
 class SoSeparator;
+class SoSwitch;
 class SoGroup;
 
 namespace SWDWG
@@ -65,6 +66,21 @@ public:
     std::vector<std::string> getDisplayModes() const override;
     void setDisplayMode(const char* ModeName) override;
 
+    // 性能修复 BEGIN —— 文字分级显示（LOD）
+    //! Hide the glyph geometry while the text would be smaller than
+    //! \a minPixels on screen.  Coin's SoAsciiText costs about 0.7 ms per text
+    //! per camera frame on text-heavy drawings, so a sheet with 17k labels
+    //! froze every pan/zoom until the unreadable specks were skipped.
+    //! \a mmPerPixel is the active view's world size of one screen pixel; the
+    //! call is a no-op when it is not positive.  Nothing is hidden when
+    //! \a minPixels is zero (LOD disabled).
+    void applyTextLod(double mmPerPixel, double minPixels);
+    //! World size of one screen pixel in the active 3D view, 0 when unknown.
+    static double currentMmPerPixel();
+    //! True while the LOD has the glyph nodes switched off.
+    bool isTextLodHidden() const;
+    // 性能修复 END
+
 protected:
     void onChanged(const App::Property* prop) override;
 
@@ -108,6 +124,9 @@ private:
     SoTransform* pTransform;   //!< anchor + rotation (DWG rotation centre)
     SoGroup* pLineGroup;       //!< one offset+glyph sub-tree per line
     SoSeparator* pRoot = nullptr;
+    // 性能修复 BEGIN —— LOD 开关（0 = 画字形，SO_SWITCH_NONE = 跳过）
+    SoSwitch* pTextSwitch = nullptr;
+    // 性能修复 END
     //! Per-line width-factor / mirror scale nodes.  A separate node per line
     //! is required because Coin3D removes a node from its previous parent
     //! when it is added to another group, so a single shared node would only

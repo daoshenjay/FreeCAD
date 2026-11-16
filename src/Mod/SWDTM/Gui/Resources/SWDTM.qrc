@@ -1,0 +1,14 @@
+<!DOCTYPE RCC><RCC version="1.0">
+    <qresource>
+        <file>icons/SWDTMWorkbench.svg</file>
+        <file>icons/SWDTM_Test.svg</file>
+        <file>icons/SWDTM_CreateDTM.svg</file>
+        <file>icons/SWDTM_TextLayerDTM.svg</file>
+        <file>icons/SWDTM_Volume.svg</file>
+        <file>icons/SWDTM_Merge.svg</file>
+        <file>icons/SWDTM_SlopeLines.svg</file>
+        <file>icons/SWDTM_CutHole.svg</file>
+        <file>icons/SWDTM_ClipByPolygon.svg</file>
+        <file>icons/SWDTM_Section.svg</file>
+    </qresource>
+</RCC>
