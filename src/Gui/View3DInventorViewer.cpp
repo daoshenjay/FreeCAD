@@ -5249,6 +5249,16 @@ void View3DInventorViewer::viewBoundBox(const SbBox3d& box)
     }
 
     float aspectratio = getSoRenderManager()->getViewportRegion().getViewportAspectRatio();
+    // A freshly created 3D view has not been laid out yet, so the viewport can
+    // still be 0x0 and the aspect ratio comes out as NaN (or Inf when only the
+    // height is zero).  The fit below feeds it straight into the camera, which
+    // then stores NaN in position/focalDistance; that camera later fails to be
+    // read back (e.g. the sketch camera saved by TempoVis), so keep the value
+    // usable instead of poisoning the camera.  The box itself is guarded
+    // above.
+    if (!std::isfinite(aspectratio) || aspectratio <= 0.0f) {
+        aspectratio = 1.0f;
+    }
     switch (cam->viewportMapping.getValue()) {
         case SoCamera::CROP_VIEWPORT_FILL_FRAME:
         case SoCamera::CROP_VIEWPORT_LINE_FRAME:
