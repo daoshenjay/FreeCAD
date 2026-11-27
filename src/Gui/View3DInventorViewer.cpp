@@ -106,6 +106,7 @@
 #include <QMessageBox>
 #include <QMimeData>
 #include <QOpenGLFramebufferObject>
+#include <QOpenGLFunctions>
 #include <QOpenGLWidget>
 #include <QScopeGuard>
 #include <QSurfaceFormat>
@@ -3074,6 +3075,88 @@ QImage View3DInventorViewer::grabFramebuffer()
     // QOpenGLWidget resolves multisampling and renders the live widget as
     // necessary before reading its framebuffer.
     return gl->grabFramebuffer().convertToFormat(QImage::Format_RGB32);
+}
+
+bool View3DInventorViewer::readDepthBuffer(std::vector<float>& depth, SbVec2s& size, int divisor)
+{
+    depth.clear();
+    size.setValue(0, 0);
+
+    auto widget = static_cast<QOpenGLWidget*>(this->viewport());  // NOLINT
+    if (!widget) {
+        return false;
+    }
+    // makeCurrent() makes the context current and binds the framebuffer of the
+    // widget, whose depth attachment holds the values of the last rendered
+    // frame.  Release both again on every path, otherwise the widget is left
+    // with a current context and a bound offscreen framebuffer.
+    widget->makeCurrent();
+    const auto releaseContext = qScopeGuard([widget] { widget->doneCurrent(); });
+    QOpenGLContext* context = QOpenGLContext::currentContext();
+    if (!context) {
+        return false;
+    }
+    QOpenGLFunctions* functions = context->functions();
+
+    // The size of the framebuffer, not of the widget: on a fractional device
+    // pixel ratio the two can differ by a pixel, and reading outside of the
+    // framebuffer is undefined.
+    GLint viewport[4] = {0, 0, 0, 0};
+    functions->glGetIntegerv(GL_VIEWPORT, viewport);
+    int width = int(viewport[2]);
+    int height = int(viewport[3]);
+    if (width < 2 || height < 2) {
+        const double pixelRatio = widget->devicePixelRatioF();
+        width = int(std::lround(double(widget->width()) * pixelRatio));
+        height = int(std::lround(double(widget->height()) * pixelRatio));
+    }
+    if (width < 2 || height < 2) {
+        return false;
+    }
+
+    divisor = std::clamp(divisor, 1, 64);
+    // Round up so that the last, possibly partial, block of pixels stays inside
+    // the buffer.  Rounding down would overflow it, because the last row of the
+    // viewport can still belong to that block.
+    const int sampledWidth = (width + divisor - 1) / divisor;
+    const int sampledHeight = (height + divisor - 1) / divisor;
+
+    // Drop errors left behind by earlier rendering so that only a failure of the
+    // read below is reported.
+    for (int i = 0; i < 64 && functions->glGetError() != GL_NO_ERROR; ++i) {
+    }
+
+    // Transfer in strips: a 4K viewport would otherwise need a 130 MB buffer for
+    // a single read.
+    constexpr int maxPixelsPerStrip = 1 << 20;
+    const int stripHeight = std::max(maxPixelsPerStrip / width, 1);
+    std::vector<float> strip(std::size_t(width) * std::size_t(stripHeight));
+    depth.resize(std::size_t(sampledWidth) * std::size_t(sampledHeight));
+    functions->glPixelStorei(GL_PACK_ALIGNMENT, 4);
+
+    for (int y0 = 0; y0 < height; y0 += stripHeight) {
+        const int rows = std::min(stripHeight, height - y0);
+        functions->glReadPixels(0, y0, width, rows, GL_DEPTH_COMPONENT, GL_FLOAT, strip.data());
+        if (functions->glGetError() != GL_NO_ERROR) {
+            depth.clear();
+            size.setValue(0, 0);
+            return false;
+        }
+        for (int row = 0; row < rows; ++row) {
+            const int targetRow = (y0 + row) / divisor;
+            if (targetRow >= sampledHeight) {
+                continue;
+            }
+            const float* source = strip.data() + std::size_t(row) * std::size_t(width);
+            float* target = depth.data() + std::size_t(targetRow) * std::size_t(sampledWidth);
+            for (int x = 0; x < sampledWidth; ++x) {
+                target[x] = source[std::min(x * divisor, width - 1)];
+            }
+        }
+    }
+
+    size.setValue(static_cast<short>(sampledWidth), static_cast<short>(sampledHeight));
+    return true;
 }
 
 QImage View3DInventorViewer::renderToImage(const RenderImageOptions& options)

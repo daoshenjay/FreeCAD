@@ -268,6 +268,20 @@ public:
     /** Capture the live viewport framebuffer as a raster-oriented image. */
     QImage grabFramebuffer();
 
+    /** Read back the depth buffer of the last rendered frame.
+     *
+     * The widget keeps its framebuffer between frames, so reading its depth
+     * attachment needs no re-render and no scene traversal, which keeps the cost
+     * independent of the complexity of the scene.
+     *
+     * \param depth receives the depth values in [0, 1], row major, with row 0
+     *              at the bottom of the viewport.
+     * \param size receives the size of the returned image in pixels.
+     * \param divisor downsampling factor, at least 1; 1 reads every pixel.
+     * \return true when a depth image could be read.
+     */
+    bool readDepthBuffer(std::vector<float>& depth, SbVec2s& size, int divisor = 4);
+
     void setViewing(bool enable) override;
     virtual void setCursorEnabled(bool enable);
 

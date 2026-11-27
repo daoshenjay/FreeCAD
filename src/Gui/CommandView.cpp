@@ -736,6 +736,111 @@ bool StdCmdToggleClipPlane::hasClipping(App::Document* doc) const
 }
 
 //===========================================================================
+// StdCmdDrawStyleMode
+//===========================================================================
+class StdCmdDrawStyleMode: public Gui::Command
+{
+public:
+    StdCmdDrawStyleMode(const char* name,
+                        const char* mode,
+                        const char* menuText,
+                        const char* toolTip,
+                        const char* pixmap,
+                        const char* accel);
+    ~StdCmdDrawStyleMode() override = default;
+    const char* className() const override
+    {
+        // Use the translation context of the draw style command
+        return "Std_DrawStyle";
+    }
+
+protected:
+    void activated(int iMsg) override;
+    bool isActive() override;
+    Gui::Action* createAction() override;
+
+private:
+    std::string mode;
+};
+
+StdCmdDrawStyleMode::StdCmdDrawStyleMode(const char* name,
+                                         const char* mode,
+                                         const char* menuText,
+                                         const char* toolTip,
+                                         const char* pixmap,
+                                         const char* accel)
+    : Command(name)
+    , mode(mode)
+{
+    sGroup = "Standard-View";
+    sMenuText = menuText;
+    sToolTipText = toolTip;
+    sStatusTip = toolTip;
+    sWhatsThis = "Std_DrawStyle";
+    sPixmap = pixmap;
+    sAccel = accel;
+    eType = Alter3DView;
+}
+
+Gui::Action* StdCmdDrawStyleMode::createAction()
+{
+    Gui::Action* pcAction = Command::createAction();
+    // Make the QAction checkable directly instead of using Action::setCheckable().
+    // The latter reconnects QAction::triggered to QAction::toggled which makes the
+    // command being invoked whenever another action of an exclusive action group
+    // becomes checked, i.e. the previous draw style would be applied first.
+    pcAction->action()->setCheckable(true);
+    return pcAction;
+}
+
+bool StdCmdDrawStyleMode::isActive()
+{
+    Gui::Document* doc = getActiveGuiDocument();
+    if (!doc) {
+        return false;
+    }
+
+    // Do not change the check state while the command is invoked. In that case the
+    // activated action is already checked and the other actions of the exclusive
+    // action group have already been unchecked.
+    if (triggerSource() == Command::TriggerNone && _pcAction) {
+        auto view = qobject_cast<View3DInventor*>(getMainWindow()->activeWindow());
+        if (view && view->getViewer()) {
+            _pcAction->setChecked(view->getViewer()->getOverrideMode() == mode);
+        }
+    }
+
+    return true;
+}
+
+void StdCmdDrawStyleMode::activated(int)
+{
+    Gui::Document* doc = getActiveGuiDocument();
+    if (!doc) {
+        return;
+    }
+
+    bool oneChangedSignal = false;
+    for (Gui::MDIView* mdiView : doc->getMDIViews()) {
+        auto view = qobject_cast<View3DInventor*>(mdiView);
+        if (!view) {
+            continue;
+        }
+        View3DInventorViewer* viewer = view->getViewer();
+        if (!viewer) {
+            continue;
+        }
+        if (oneChangedSignal) {
+            viewer->updateOverrideMode(mode);
+        }
+        else {
+            viewer->setOverrideMode(mode);
+            oneChangedSignal = true;
+        }
+    }
+}
+
+//===========================================================================
 // StdCmdDrawStyle
 //===========================================================================
 class StdCmdDrawStyle: public Gui::Command
@@ -743,12 +848,10 @@ class StdCmdDrawStyle: public Gui::Command
 public:
     StdCmdDrawStyle();
     ~StdCmdDrawStyle() override = default;
-    void languageChange() override;
     const char* className() const override
     {
         return "StdCmdDrawStyle";
     }
-    void updateIcon(const Gui::MDIView* view);
 
 protected:
     void activated(int iMsg) override;
@@ -766,10 +869,6 @@ StdCmdDrawStyle::StdCmdDrawStyle()
     sWhatsThis = "Std_DrawStyle";
     sPixmap = "DrawStyleAsIs";
     eType = Alter3DView;
-
-    this->getGuiApplication()->signalActivateView.connect([this](auto view) {
-        this->updateIcon(view);
-    });
 }
 
 Gui::Action* StdCmdDrawStyle::createAction()
@@ -779,177 +878,40 @@ Gui::Action* StdCmdDrawStyle::createAction()
     pcAction->setIsMode(true);
     applyCommandData(this->className(), pcAction);
 
-    QAction* a0 = pcAction->addAction(QString());
-    a0->setCheckable(true);
-    a0->setIcon(BitmapFactory().iconFromTheme("DrawStyleAsIs"));
-    a0->setChecked(true);
-    a0->setObjectName(QStringLiteral("Std_DrawStyleAsIs"));
-    a0->setShortcut(QKeySequence(QStringLiteral("V,1")));
-    a0->setWhatsThis(QString::fromUtf8(getWhatsThis()));
-    QAction* a1 = pcAction->addAction(QString());
-    a1->setCheckable(true);
-    a1->setIcon(BitmapFactory().iconFromTheme("DrawStylePoints"));
-    a1->setObjectName(QStringLiteral("Std_DrawStylePoints"));
-    a1->setShortcut(QKeySequence(QStringLiteral("V,2")));
-    a1->setWhatsThis(QString::fromUtf8(getWhatsThis()));
-    QAction* a2 = pcAction->addAction(QString());
-    a2->setCheckable(true);
-    a2->setIcon(BitmapFactory().iconFromTheme("DrawStyleWireFrame"));
-    a2->setObjectName(QStringLiteral("Std_DrawStyleWireframe"));
-    a2->setShortcut(QKeySequence(QStringLiteral("V,3")));
-    a2->setWhatsThis(QString::fromUtf8(getWhatsThis()));
-    QAction* a3 = pcAction->addAction(QString());
-    a3->setCheckable(true);
-    a3->setIcon(BitmapFactory().iconFromTheme("DrawStyleHiddenLine"));
-    a3->setObjectName(QStringLiteral("Std_DrawStyleHiddenLine"));
-    a3->setShortcut(QKeySequence(QStringLiteral("V,4")));
-    a3->setWhatsThis(QString::fromUtf8(getWhatsThis()));
-    QAction* a4 = pcAction->addAction(QString());
-    a4->setCheckable(true);
-    a4->setIcon(BitmapFactory().iconFromTheme("DrawStyleNoShading"));
-    a4->setObjectName(QStringLiteral("Std_DrawStyleNoShading"));
-    a4->setShortcut(QKeySequence(QStringLiteral("V,5")));
-    a4->setWhatsThis(QString::fromUtf8(getWhatsThis()));
-    QAction* a5 = pcAction->addAction(QString());
-    a5->setCheckable(true);
-    a5->setIcon(BitmapFactory().iconFromTheme("DrawStyleShaded"));
-    a5->setObjectName(QStringLiteral("Std_DrawStyleShaded"));
-    a5->setShortcut(QKeySequence(QStringLiteral("V,6")));
-    a5->setWhatsThis(QString::fromUtf8(getWhatsThis()));
-    QAction* a6 = pcAction->addAction(QString());
-    a6->setCheckable(true);
-    a6->setIcon(BitmapFactory().iconFromTheme("DrawStyleFlatLines"));
-    a6->setObjectName(QStringLiteral("Std_DrawStyleFlatLines"));
-    a6->setShortcut(QKeySequence(QStringLiteral("V,7")));
-    a6->setWhatsThis(QString::fromUtf8(getWhatsThis()));
-
-    pcAction->setIcon(a0->icon());
+    // Share the actions of the draw style commands with the action group so that the
+    // menu and the context menu show the same state as the toolbars the commands are
+    // added to.
+    for (const char* name : {"Std_DrawStyleWireframe", "Std_DrawStyleFlatLines"}) {
+        if (auto cmd = Gui::Application::Instance->commandManager().getCommandByName(name)) {
+            cmd->addToGroup(pcAction);
+        }
+    }
 
     _pcAction = pcAction;
-    languageChange();
     return pcAction;
-}
-
-void StdCmdDrawStyle::languageChange()
-{
-    Command::languageChange();
-
-    if (!_pcAction) {
-        return;
-    }
-    auto pcAction = qobject_cast<Gui::ActionGroup*>(_pcAction);
-    QList<QAction*> a = pcAction->actions();
-
-    a[0]->setText(QCoreApplication::translate("Std_DrawStyle", "As Is"));
-    a[0]->setToolTip(QCoreApplication::translate("Std_DrawStyle", "Normal mode"));
-
-    a[1]->setText(QCoreApplication::translate("Std_DrawStyle", "Points"));
-    a[1]->setToolTip(QCoreApplication::translate("Std_DrawStyle", "Points mode"));
-
-    a[2]->setText(QCoreApplication::translate("Std_DrawStyle", "Wireframe"));
-    a[2]->setToolTip(QCoreApplication::translate("Std_DrawStyle", "Wireframe mode"));
-
-    a[3]->setText(QCoreApplication::translate("Std_DrawStyle", "Hidden Line"));
-    a[3]->setToolTip(QCoreApplication::translate("Std_DrawStyle", "Hidden line mode"));
-
-    a[4]->setText(QCoreApplication::translate("Std_DrawStyle", "No Shading"));
-    a[4]->setToolTip(QCoreApplication::translate("Std_DrawStyle", "No shading mode"));
-
-    a[5]->setText(QCoreApplication::translate("Std_DrawStyle", "Shaded"));
-    a[5]->setToolTip(QCoreApplication::translate("Std_DrawStyle", "Shaded mode"));
-
-    a[6]->setText(QCoreApplication::translate("Std_DrawStyle", "Flat Lines"));
-    a[6]->setToolTip(QCoreApplication::translate("Std_DrawStyle", "Flat lines mode"));
-}
-
-void StdCmdDrawStyle::updateIcon(const MDIView* view)
-{
-    const auto view3d = dynamic_cast<const Gui::View3DInventor*>(view);
-    if (!view3d) {
-        return;
-    }
-    Gui::View3DInventorViewer* viewer = view3d->getViewer();
-    if (!viewer) {
-        return;
-    }
-    std::string mode(viewer->getOverrideMode());
-    auto actionGroup = dynamic_cast<Gui::ActionGroup*>(_pcAction);
-    if (!actionGroup) {
-        return;
-    }
-
-    if (mode == "Point") {
-        actionGroup->setCheckedAction(1);
-        return;
-    }
-    if (mode == "Wireframe") {
-        actionGroup->setCheckedAction(2);
-        return;
-    }
-    if (mode == "Hidden Line") {
-        actionGroup->setCheckedAction(3);
-        return;
-    }
-    if (mode == "No shading") {
-        actionGroup->setCheckedAction(4);
-        return;
-    }
-    if (mode == "Shaded") {
-        actionGroup->setCheckedAction(5);
-        return;
-    }
-    if (mode == "Flat Lines") {
-        actionGroup->setCheckedAction(6);
-        return;
-    }
-    actionGroup->setCheckedAction(0);
 }
 
 void StdCmdDrawStyle::activated(int iMsg)
 {
-    Gui::Document* doc = this->getActiveGuiDocument();
-    std::list<MDIView*> views = doc->getMDIViews();
-    std::list<MDIView*>::iterator viewIt;
-    bool oneChangedSignal(false);
-    for (viewIt = views.begin(); viewIt != views.end(); ++viewIt) {
-        auto view = qobject_cast<View3DInventor*>(*viewIt);
-        if (view) {
-            View3DInventorViewer* viewer;
-            viewer = view->getViewer();
-            if (viewer) {
-                switch (iMsg) {
-                    case 1:
-                        (oneChangedSignal) ? viewer->updateOverrideMode("Point")
-                                           : viewer->setOverrideMode("Point");
-                        break;
-                    case 2:
-                        (oneChangedSignal) ? viewer->updateOverrideMode("Wireframe")
-                                           : viewer->setOverrideMode("Wireframe");
-                        break;
-                    case 3:
-                        (oneChangedSignal) ? viewer->updateOverrideMode("Hidden Line")
-                                           : viewer->setOverrideMode("Hidden Line");
-                        break;
-                    case 4:
-                        (oneChangedSignal) ? viewer->updateOverrideMode("No Shading")
-                                           : viewer->setOverrideMode("No Shading");
-                        break;
-                    case 5:
-                        (oneChangedSignal) ? viewer->updateOverrideMode("Shaded")
-                                           : viewer->setOverrideMode("Shaded");
-                        break;
-                    case 6:
-                        (oneChangedSignal) ? viewer->updateOverrideMode("Flat Lines")
-                                           : viewer->setOverrideMode("Flat Lines");
-                        break;
-                    default:
-                        (oneChangedSignal) ? viewer->updateOverrideMode("As Is")
-                                           : viewer->setOverrideMode("As Is");
-                        break;
-                }
-                oneChangedSignal = true;
-            }
-        }
+    // When an action of the drop-down menu has been clicked the child command has
+    // already applied the new draw style.
+    if (triggerSource() == Command::TriggerChildAction) {
+        return;
+    }
+
+    // The main button of the drop-down action of a custom toolbar invokes the child
+    // command of the action that is selected in the menu.
+    auto group = qobject_cast<Gui::ActionGroup*>(_pcAction);
+    if (!group) {
+        return;
+    }
+    const QList<QAction*> actions = group->actions();
+    if (iMsg < 0 || iMsg >= actions.size()) {
+        return;
+    }
+    QByteArray name = actions.at(iMsg)->objectName().toLatin1();
+    if (auto cmd = Gui::Application::Instance->commandManager().getCommandByName(name)) {
+        cmd->invoke(0, Command::TriggerAction);
     }
 }
 
@@ -4271,6 +4233,22 @@ void CreateViewStdCommands()
     rcCmdMgr.addCommand(new StdOrthographicCamera());
     rcCmdMgr.addCommand(new StdPerspectiveCamera());
     rcCmdMgr.addCommand(new StdCmdToggleClipPlane());
+    rcCmdMgr.addCommand(new StdCmdDrawStyleMode(
+        "Std_DrawStyleWireframe",
+        "Wireframe",
+        QT_TRANSLATE_NOOP("Std_DrawStyle", "Wireframe"),
+        QT_TRANSLATE_NOOP("Std_DrawStyle", "Wireframe mode"),
+        "DrawStyleWireFrame",
+        "V,3"
+    ));
+    rcCmdMgr.addCommand(new StdCmdDrawStyleMode(
+        "Std_DrawStyleFlatLines",
+        "Flat Lines",
+        QT_TRANSLATE_NOOP("Std_DrawStyle", "Flat Lines"),
+        QT_TRANSLATE_NOOP("Std_DrawStyle", "Flat lines mode"),
+        "DrawStyleFlatLines",
+        "V,7"
+    ));
     rcCmdMgr.addCommand(new StdCmdDrawStyle());
     rcCmdMgr.addCommand(new StdCmdViewSaveCamera());
     rcCmdMgr.addCommand(new StdCmdViewRestoreCamera());

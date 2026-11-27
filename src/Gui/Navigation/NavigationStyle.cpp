@@ -50,6 +50,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <string>
 
 #include <Base/Interpreter.h>
 #include <App/Application.h>
@@ -929,6 +930,13 @@ void NavigationStyle::reorientCamera(
 #else
         constexpr float orthographicFocalDistance = 1;
 #endif
+        // Normalize the axial focal distance *before* deriving the focal point.
+        // A fit-to-view leaves an orthographic camera with a focal distance of
+        // the model's depth (tens of metres here); deriving the focal point from
+        // it would teleport the camera by that much along the view axis on the
+        // first rotation, push the model behind the near plane and make every
+        // depth-buffer read afterwards meaningless.
+        camera->focalDistance = orthographicFocalDistance;
         // Double-precision focal point: the float variant is quantized to
         // the 64 mm grid at 1e9 mm absolute coordinates, and snapping the
         // camera to it laterally shifts the view by up to ~32 mm on the
@@ -936,7 +944,6 @@ void NavigationStyle::reorientCamera(
         const SbVec3d focalPoint = viewer->getFocalPointD();
         const SbVec3d oldPosition = camera->position.getValue();
         camera->position = focalPoint - SbVec3d(direction) * double(orthographicFocalDistance);
-        camera->focalDistance = orthographicFocalDistance;
 
         // The camera jumps along its view axis, so every scene point changes
         // its depth by the same amount (oldPosition - newPosition) . direction
@@ -1860,6 +1867,274 @@ inline bool isExactInFloat32(const SbVec3f& point)
     return std::fabs(point[0]) < limit && std::fabs(point[1]) < limit
         && std::fabs(point[2]) < limit;
 }
+
+// The ray under the cursor hit nothing.  Anchor the orbit on the point of the
+// model that is closest to the cursor ray instead of on the focal plane: the
+// focal plane sits at the camera's focal distance - a fixed 250 mm in an
+// orthographic view, and in a perspective view often far behind the model - so
+// orbiting a point on it lets the model swing away from the cursor instead of
+// turning in place.
+//
+// The closest point is looked up in the depth buffer of the last rendered frame.
+// Every pixel of that buffer is a point of the visible surface, and an occluded
+// point can never be closer to the cursor ray than the visible point in the same
+// direction, so the nearest point is in that image.  One framebuffer read thus
+// answers the question for the whole scene, whereas probing rays outwards from
+// the cursor needs a pick per probe and scales with the complexity of the model.
+//
+// The distance returned is the view distance of that point, so the caller can
+// place the anchor on the plane through it that is perpendicular to the viewing
+// direction, i.e. on the cursor ray at the depth of the nearest surface point.
+// The depth directly under the cursor is reported as well: it tells whether the
+// cursor is over the model at all, which a pick cannot decide reliably once the
+// float32 pick ray itself is quantized at large absolute coordinates.
+bool findNearestViewDistance(Gui::View3DInventorViewer* viewer,
+                             SoCamera* cam,
+                             const SbViewVolume& vv,
+                             const SbVec2f& cursor,
+                             double& viewDistance,
+                             double& cursorDistance,
+                             bool& cursorOnSurface)
+{
+    std::vector<float> depth;
+    SbVec2s size;
+    // A quarter of the viewport is plenty for a pivot and keeps the transfer
+    // small even on a 4K screen.
+    constexpr int divisor = 4;
+    if (!viewer->readDepthBuffer(depth, size, divisor)) {
+        return false;
+    }
+
+    const int width = size[0];
+    const int height = size[1];
+    if (width < 1 || height < 1 || depth.size() != std::size_t(width) * std::size_t(height)) {
+        return false;
+    }
+
+    const double nearDistance = cam->nearDistance.getValue();
+    const double farDistance = cam->farDistance.getValue();
+    if (!(farDistance > nearDistance)) {
+        return false;
+    }
+    const bool orthographic = cam->getTypeId().isDerivedFrom(SoOrthographicCamera::getClassTypeId());
+
+    // Extents of the frustum: at the near plane for a perspective camera and in
+    // world units for an orthographic one.
+    const double halfWidth = 0.5 * double(vv.getWidth());
+    const double halfHeight = 0.5 * double(vv.getHeight());
+    const double scaleX = orthographic ? halfWidth : halfWidth / nearDistance;
+    const double scaleY = orthographic ? halfHeight : halfHeight / nearDistance;
+
+    const double cursorX = scaleX * (2.0 * double(cursor[0]) - 1.0);
+    const double cursorY = scaleY * (2.0 * double(cursor[1]) - 1.0);
+
+    const int cursorPixelX = std::clamp(int(double(cursor[0]) * double(width)), 0, width - 1);
+    const int cursorPixelY = std::clamp(int(double(cursor[1]) * double(height)), 0, height - 1);
+    cursorDistance = 0.0;
+    cursorOnSurface = false;
+
+    double bestScore = std::numeric_limits<double>::max();
+    double bestDistance = 0.0;
+
+    for (int y = 0; y < height; ++y) {
+        const double offsetY = scaleY * (2.0 * (double(y) + 0.5) / double(height) - 1.0);
+        const float* row = depth.data() + std::size_t(y) * std::size_t(width);
+        for (int x = 0; x < width; ++x) {
+            const float z = row[x];
+            if (!(z >= 0.0f && z < 1.0f)) {
+                continue;  // background
+            }
+            // Depth buffer value, in the [0, 1] window range of OpenGL, to the
+            // distance along the viewing direction.  The perspective mapping is
+            // non-linear, so the inverse must be used here rather than the
+            // window depth itself.
+            const double distance = orthographic
+                ? nearDistance + double(z) * (farDistance - nearDistance)
+                : nearDistance * farDistance
+                    / (farDistance - double(z) * (farDistance - nearDistance));
+            if (!(distance > 0.0)) {
+                continue;
+            }
+
+            // A pixel within one sample of the cursor covers the cursor itself;
+            // the front-most one is what the user sees there.
+            if (std::abs(x - cursorPixelX) <= 1 && std::abs(y - cursorPixelY) <= 1
+                && (!cursorOnSurface || distance < cursorDistance)) {
+                cursorOnSurface = true;
+                cursorDistance = distance;
+            }
+
+            const double offsetX = scaleX * (2.0 * (double(x) + 0.5) / double(width) - 1.0);
+            const double dx = offsetX - cursorX;
+            const double dy = offsetY - cursorY;
+            double score = dx * dx + dy * dy;
+            if (!orthographic) {
+                // Squared distance between the surface point and the cursor ray,
+                // both expressed in the camera frame where the cursor ray is
+                // (cursorX, cursorY, 1).  The length of that direction is the
+                // same for every pixel and can be left out of the comparison.
+                const double cross = offsetX * cursorY - offsetY * cursorX;
+                score = distance * distance * (score + cross * cross);
+            }
+
+            if (score < bestScore) {
+                bestScore = score;
+                bestDistance = distance;
+            }
+        }
+    }
+
+    if (bestScore == std::numeric_limits<double>::max()) {
+        return false;
+    }
+    viewDistance = bestDistance;
+    return true;
+}
+
+// Anchor the orbit on the cursor ray at the depth of the visible surface that is
+// closest to that ray.  The depth buffer holds a view-space quantity, so unlike a
+// pick - which is float32 all the way down and quantized to 64 mm at 1e9 mm - it
+// keeps its precision at large absolute coordinates.
+//
+// When the cursor is over a surface the depth directly under it is used, which
+// also covers the case of a pick that failed although the cursor clearly points
+// at the model: at large coordinates the pick ray is quantized as well and can
+// pass next to a small part.
+bool depthAnchorUnderCursor(Gui::View3DInventorViewer* viewer,
+                            const SoEvent* ev,
+                            SbVec3d& anchor,
+                            double& viewDistance)
+{
+    const SbViewportRegion& vp = viewer->getSoRenderManager()->getViewportRegion();
+    SoCamera* cam = viewer->getSoRenderManager()->getCamera();
+    if (!cam) {
+        return false;
+    }
+    const SbViewVolume vv = cam->getViewVolume(vp.getViewportAspectRatio());
+    const SbVec2f currpos = ev->getNormalizedPosition(vp);
+    double cursorDistance = 0.0;
+    bool onSurface = false;
+    if (!findNearestViewDistance(viewer, cam, vv, currpos, viewDistance, cursorDistance, onSurface)) {
+        return false;
+    }
+    const double distance = onSurface ? cursorDistance : viewDistance;
+    viewDistance = distance;
+
+    SbDPLine line;
+    vv.projectPointToLine(currpos, line);
+    const SbDPPlane plane = vv.getPlaneDP(distance);
+    if (!plane.intersect(line, anchor)) {
+        return false;
+    }
+    return true;
+}
+
+// Anchor the orbit on the cursor ray at a given view distance.  The ray is taken
+// from the same view volume SoRayPickAction uses, so it is exactly the ray that
+// hit the model; only the point Coin hands back to us is float32.
+bool rayAnchorAtDistance(Gui::View3DInventorViewer* viewer,
+                         const SoEvent* ev,
+                         double viewDistance,
+                         SbVec3d& anchor)
+{
+    const SbViewportRegion& vp = viewer->getSoRenderManager()->getViewportRegion();
+    SoCamera* cam = viewer->getSoRenderManager()->getCamera();
+    if (!cam) {
+        return false;
+    }
+    const SbViewVolume vv = cam->getViewVolume(vp.getViewportAspectRatio());
+    SbDPLine line;
+    vv.projectPointToLine(ev->getNormalizedPosition(vp), line);
+    const SbDPPlane plane = vv.getPlaneDP(viewDistance);
+    return plane.intersect(line, anchor);
+}
+
+// Anchor the orbit on the cursor ray at the depth of the model's bounding box.
+// The bounds are kept in double precision, so this stays exact at any absolute
+// coordinate, and it is cheap: it only depends on the cursor ray and the box.
+// It is the fallback when the depth buffer cannot be trusted or is not readable.
+// The optional depth range tells the caller which view distances the model can
+// possibly cover, so a depth read outside of it can be discarded.
+bool boundBoxAnchor(Gui::View3DInventorViewer* viewer,
+                    const SoEvent* ev,
+                    SbVec3d& anchor,
+                    double& viewDistance,
+                    double* depthMin = nullptr,
+                    double* depthMax = nullptr)
+{
+    const SbViewportRegion& vp = viewer->getSoRenderManager()->getViewportRegion();
+    SoCamera* cam = viewer->getSoRenderManager()->getCamera();
+    if (!cam) {
+        return false;
+    }
+    Base::BoundBox3d box;
+    if (!viewer->getObjectBoundBox(box) || !box.IsValid()) {
+        return false;
+    }
+
+    const SbViewVolume vv = cam->getViewVolume(vp.getViewportAspectRatio());
+    SbDPLine line;
+    vv.projectPointToLine(ev->getNormalizedPosition(vp), line);
+    const SbVec3d origin(line.getPosition());
+    const SbVec3d direction(line.getDirection());
+    const double sqrLength = direction.sqrLength();
+    if (!(sqrLength > 0.0)) {
+        return false;
+    }
+
+    const SbVec3d boxMin(box.MinX, box.MinY, box.MinZ);
+    const SbVec3d boxMax(box.MaxX, box.MaxY, box.MaxZ);
+    const Base::Vector3d boxCenter = box.GetCenter();
+    // Alternate between the point of the ray closest to the current box point
+    // and the point of the box closest to that ray point; for a convex box this
+    // converges to the point of the box closest to the ray.
+    SbVec3d onBox(boxCenter.x, boxCenter.y, boxCenter.z);
+    for (int i = 0; i < 8; ++i) {
+        const SbVec3d onRay = origin + direction * ((onBox - origin).dot(direction) / sqrLength);
+        onBox.setValue(std::clamp(onRay[0], boxMin[0], boxMax[0]),
+                       std::clamp(onRay[1], boxMin[1], boxMax[1]),
+                       std::clamp(onRay[2], boxMin[2], boxMax[2]));
+    }
+
+    SbVec3f viewDirection;
+    cam->orientation.getValue().multVec(SbVec3f(0.0F, 0.0F, -1.0F), viewDirection);
+    const SbVec3d eye(cam->position.getValue());
+    const SbVec3d dir(viewDirection);
+    viewDistance = (onBox - eye).dot(dir);
+    if (!std::isfinite(viewDistance)) {
+        return false;
+    }
+    if (!(viewDistance > 0.0)) {
+        // In an orthographic view the camera may sit inside or even behind the
+        // model's box (it is allowed to carry a negative near plane there), so
+        // the nearest point of the box can have a non-positive view distance.
+        // Fall back to the focal plane instead of giving up, and still report
+        // the depth range so the caller can validate depth-buffer reads.
+        viewDistance = std::max(static_cast<double>(cam->focalDistance.getValue()), 1.0);
+    }
+
+    if (depthMin || depthMax) {
+        double rangeMin = std::numeric_limits<double>::max();
+        double rangeMax = std::numeric_limits<double>::lowest();
+        for (int corner = 0; corner < 8; ++corner) {
+            const SbVec3d point((corner & 1) ? boxMax[0] : boxMin[0],
+                                (corner & 2) ? boxMax[1] : boxMin[1],
+                                (corner & 4) ? boxMax[2] : boxMin[2]);
+            const double depth = (point - eye).dot(dir);
+            rangeMin = std::min(rangeMin, depth);
+            rangeMax = std::max(rangeMax, depth);
+        }
+        if (depthMin) {
+            *depthMin = rangeMin;
+        }
+        if (depthMax) {
+            *depthMax = rangeMax;
+        }
+    }
+
+    const SbDPPlane plane = vv.getPlaneDP(viewDistance);
+    return plane.intersect(line, anchor);
+}
 }  // namespace
 
 void NavigationStyle::saveCursorPosition(const SoEvent* const ev)
@@ -1916,17 +2191,83 @@ void NavigationStyle::saveCursorPosition(const SoEvent* const ev)
         SoPickedPoint* picked = rpaction.getPickedPoint();
         if (picked) {
             const SbVec3f point = picked->getPoint();
-            // Coin picks in float32 all the way down, so at large coordinates
-            // the scene point is quantized.  Fall back to the exact focal plane
-            // point of the same event, which is still under the cursor.
-            if (isExactInFloat32(point) || !haveFocalPlanePoint) {
-                setRotationCenter(SbVec3d(point));
+            const bool exact = isExactInFloat32(point);
+            SbVec3d chosen;
+            if (exact) {
+                chosen = SbVec3d(point);
             }
             else {
-                setRotationCenter(focalPlanePoint);
+                // Coin picks in float32 all the way down, so at large absolute
+                // coordinates the reported point is quantized to the float32
+                // grid (64 mm at 1e9 mm).  Its view-space depth is still the
+                // depth of the surface under the cursor, and the pick ray itself
+                // is built from the double view volume, so anchor on that ray at
+                // that depth: the pivot stays exactly under the cursor and on the
+                // model instead of somewhere in front of it.
+                SoCamera* cam = viewer->getSoRenderManager()->getCamera();
+                bool anchored = false;
+                if (cam) {
+                    SbVec3f direction;
+                    cam->orientation.getValue().multVec(SbVec3f(0.0F, 0.0F, -1.0F), direction);
+                    const SbVec3d eye(cam->position.getValue());
+                    const double viewDistance = (SbVec3d(point) - eye).dot(SbVec3d(direction));
+                    anchored = viewDistance > 0.0
+                        && rayAnchorAtDistance(viewer, ev, viewDistance, chosen);
+                }
+                if (!anchored) {
+                    // A quantized hit is still on the model and far closer to the
+                    // cursor than a point of the focal plane, so prefer it.
+                    chosen = SbVec3d(point);
+                }
             }
+            setRotationCenter(chosen);
             rotationCenterIsScenePointAtCursor = true;
             return;
+        }
+
+        // Nothing under the cursor itself: take the visible surface point that
+        // is closest to the cursor ray and anchor the orbit on the cursor ray at
+        // the depth of that point.  A point of the focal plane would lie much
+        // farther away (see above), which is what let the model swing off.
+        SoCamera* cam = viewer->getSoRenderManager()->getCamera();
+        if (cam) {
+            // The bounding box is only a fallback: it is the box of the whole
+            // scene, so a single distant object stretches it across hundreds of
+            // kilometres and its nearest point has nothing to do with the model
+            // under the cursor.  The depth buffer only contains geometry that is
+            // actually rendered around the cursor, so it is the primary source
+            // and the box merely validates or replaces an unusable read.
+            double boxViewDistance = 0.0;
+            double boxDepthMin = 0.0;
+            double boxDepthMax = 0.0;
+            SbVec3d boxAnchor;
+            const bool haveBox =
+                boundBoxAnchor(viewer, ev, boxAnchor, boxViewDistance, &boxDepthMin, &boxDepthMax);
+
+            double nearestViewDistance = 0.0;
+            SbVec3d anchor;
+            const bool found = depthAnchorUnderCursor(viewer, ev, anchor, nearestViewDistance);
+            if (found && haveBox) {
+                const double margin = 0.01 * std::abs(boxDepthMax - boxDepthMin) + 1e-3;
+                if (nearestViewDistance < boxDepthMin - margin
+                    || nearestViewDistance > boxDepthMax + margin) {
+                    // A surface outside the model's depth range is not the surface
+                    // the user sees next to the cursor (background quad, overlay
+                    // marker or near-plane junk).
+                    anchor = boxAnchor;
+                    nearestViewDistance = boxViewDistance;
+                }
+            }
+            else if (!found && haveBox) {
+                anchor = boxAnchor;
+                nearestViewDistance = boxViewDistance;
+            }
+
+            if (found || haveBox) {
+                setRotationCenter(anchor);
+                rotationCenterIsScenePointAtCursor = true;
+                return;
+            }
         }
     }
 

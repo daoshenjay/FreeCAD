@@ -59,7 +59,8 @@ void WorkbenchManipulator::addSelectionFilter(Gui::ToolBarItem* toolBar)
         auto add = new Gui::ToolBarItem();  // NOLINT
         add->setCommand("Part_SelectFilter");
         auto items = view->getItems();
-        auto drawStyleIdx = items.indexOf(view->findItem("Std_DrawStyle"));
+        // Insert the selection filter right after the draw style buttons
+        auto drawStyleIdx = items.indexOf(view->findItem("Std_DrawStyleFlatLines"));
         if (drawStyleIdx >= 0 && drawStyleIdx + 1 < items.size()) {
             view->insertItem(items.at(drawStyleIdx + 1), add);
         }

@@ -57,7 +57,13 @@ target_include_directories(SWDTM PRIVATE
 SET_BIN_DIR(SWDTM SWDTM /Mod/SWDTM)
 SET_PYTHON_PREFIX_SUFFIX(SWDTM)
 
-install(TARGETS SWDTM DESTINATION ${CMAKE_INSTALL_LIBDIR})
+# 自建工作台：运行期文件都收在自己的目录里，方便单独重编后整体替换。
+# pyd 与 Init.py/InitGui.py 同处 Mod/SWDTM；只有 import 库（.lib）仍进 lib。
+install(TARGETS SWDTM
+    RUNTIME DESTINATION Mod/SWDTM
+    LIBRARY DESTINATION Mod/SWDTM
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+)
 
 # ----------------------------------------------------------------------------
 #  连接外部 DTM 算法静态库（dtm_swdtm/lib/swdtm.lib）
