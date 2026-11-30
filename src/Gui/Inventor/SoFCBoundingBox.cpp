@@ -313,6 +313,22 @@ void SoSkipBoundingGroup::getBoundingBox(SoGetBoundingBoxAction* action)
     if (mode.getValue() == INCLUDE_BBOX
         && SoSkipBoundingBoxElement::get(action->getState()) == INCLUDE_BBOX) {
         inherited::getBoundingBox(action);
+
+        // Screen space scaled content (the axis cross indicator) is transformed
+        // with a matrix that can contain infinities, which would leak into the
+        // automatic clipping planes and break the whole view.  Replace such a
+        // box with the unit box so the caller always gets usable numbers.
+        SbBox3f box = action->getXfBoundingBox().project();
+        const SbVec3f& minimum = box.getMin();
+        const SbVec3f& maximum = box.getMax();
+        const bool finite = std::isfinite(minimum[0]) && std::isfinite(minimum[1])
+            && std::isfinite(minimum[2]) && std::isfinite(maximum[0])
+            && std::isfinite(maximum[1]) && std::isfinite(maximum[2]);
+        if (!finite) {
+            SbXfBox3f fallback(SbBox3f(SbVec3f(-1.0F, -1.0F, -1.0F), SbVec3f(1.0F, 1.0F, 1.0F)));
+            fallback.setTransform(action->getXfBoundingBox().getTransform());
+            action->getXfBoundingBox() = fallback;
+        }
     }
 }
 
