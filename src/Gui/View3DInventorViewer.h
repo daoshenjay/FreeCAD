@@ -626,6 +626,14 @@ public:
     //! Double-precision bounding box of the physical object group (objectGroup)
     bool getObjectBoundBox(Base::BoundBox3d& box) const;
 
+    /** Accumulate the boxes of the visible nodes below \a group.
+     *
+     * Nodes whose box is unusable (an empty sketch reports +/-DBL_MAX, datum
+     * features report +/-1e100) are skipped instead of poisoning the result, and
+     * container view providers without geometry fall back to their subtree.
+     */
+    bool collectBoundingBox(SoGroup* group, Base::BoundBox3d& box, SoNode* skip = nullptr) const;
+
     /** Mark the camera near/far planes as stale after a scene change.
      *
      * The planes are refreshed from the double-precision object bounds before

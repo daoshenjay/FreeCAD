@@ -4522,6 +4522,80 @@ void View3DInventorViewer::moveCameraTo(const SbRotation& orientation, const SbV
     camera->position.setValue(SbVec3d(position));
 }
 
+namespace
+{
+//! Reject the sentinel boxes that empty features and datum geometry report.
+/*! A sketch without geometry reports +/-DBL_MAX and datum features report
+ *  +/-1e100.  Both are finite, so a plain NaN check lets them through, and any
+ *  camera fit or clipping range derived from them is unusable (an infinite
+ *  camera position leaves the 3D view blank).
+ */
+bool isSaneBoundingBox(const Base::BoundBox3d& box)
+{
+    constexpr double limit = 1.0e15;  // far beyond any real model (in mm)
+    return box.IsValid() && std::isfinite(box.MinX) && std::isfinite(box.MinY)
+        && std::isfinite(box.MinZ) && std::isfinite(box.MaxX) && std::isfinite(box.MaxY)
+        && std::isfinite(box.MaxZ) && std::fabs(box.MinX) < limit && std::fabs(box.MaxX) < limit
+        && std::fabs(box.MinY) < limit && std::fabs(box.MaxY) < limit
+        && std::fabs(box.MinZ) < limit && std::fabs(box.MaxZ) < limit;
+}
+}  // namespace
+
+bool View3DInventorViewer::collectBoundingBox(SoGroup* group, Base::BoundBox3d& box, SoNode* skip) const
+{
+    if (!group) {
+        return false;
+    }
+
+    SoGetBoundingBoxAction action(this->getSoRenderManager()->getViewportRegion());
+    SoSkipBoundingBoxElement::set(action.getState(), SoSkipBoundingGroup::EXCLUDE_BBOX);
+
+    // Per node, so that a single broken box can be skipped instead of poisoning
+    // the union of the whole scene.  Resolve each node to its view provider so
+    // the double precision ViewProvider::getBoundingBox() is used where
+    // available; non-view-provider nodes fall through to the float32 coin action.
+    auto addNode = [&](SoNode* node) {
+        auto vp = guiDocument ? guiDocument->getViewProvider(node) : nullptr;
+        if (!vp) {
+            action.apply(node);
+            auto bbox = action.getBoundingBox();
+            if (isValidBBox(bbox)) {
+                float minx, miny, minz, maxx, maxy, maxz;
+                bbox.getBounds(minx, miny, minz, maxx, maxy, maxz);
+                box.Add(Base::BoundBox3d(minx, miny, minz, maxx, maxy, maxz));
+            }
+            return;
+        }
+        if (!vp->isVisible()) {
+            return;
+        }
+        auto sbox = vp->getBoundingBox(nullptr, nullptr, true, const_cast<View3DInventorViewer*>(this));
+        if (isSaneBoundingBox(sbox)) {
+            box.Add(sbox);
+            return;
+        }
+        // A container view provider (a PartDesign body, for instance) has no
+        // geometry of its own, so fall back to the subtree it groups.
+        action.apply(node);
+        auto bbox = action.getBoundingBox();
+        if (isValidBBox(bbox)) {
+            float minx, miny, minz, maxx, maxy, maxz;
+            bbox.getBounds(minx, miny, minz, maxx, maxy, maxz);
+            box.Add(Base::BoundBox3d(minx, miny, minz, maxx, maxy, maxz));
+        }
+    };
+
+    for (int i = 0; i < group->getNumChildren(); ++i) {
+        SoNode* node = group->getChild(i);
+        if (node == skip) {
+            continue;
+        }
+        addNode(node);
+    }
+
+    return box.IsValid();
+}
+
 bool View3DInventorViewer::getSceneBoundBox(Base::BoundBox3d& box) const
 {
     if (!inventorSelection) {
@@ -4531,50 +4605,12 @@ bool View3DInventorViewer::getSceneBoundBox(Base::BoundBox3d& box) const
     SoGetBoundingBoxAction action(this->getSoRenderManager()->getViewportRegion());
     SoSkipBoundingBoxElement::set(action.getState(), SoSkipBoundingGroup::EXCLUDE_BBOX);
 
-    if (guiDocument && ViewParams::instance()->getUseTightBoundingBox()) {
-        // Tight path: resolve each node to its view provider so the double
-        // precision ViewProvider::getBoundingBox() is used where available.
-        // Non-view-provider nodes fall through to the float32 coin action.
-        auto addNodeBBox = [&](SoNode* node) {
-            auto vp = guiDocument->getViewProvider(node);
-            if (!vp) {
-                action.apply(node);
-                auto bbox = action.getBoundingBox();
-                if (isValidBBox(bbox)) {
-                    float minx, miny, minz, maxx, maxy, maxz;
-                    bbox.getBounds(minx, miny, minz, maxx, maxy, maxz);
-                    box.Add(Base::BoundBox3d(minx, miny, minz, maxx, maxy, maxz));
-                }
-                return;
-            }
-            if (!vp->isVisible()) {
-                return;
-            }
-            auto sbox = vp->getBoundingBox(nullptr, nullptr, true, this);
-            if (sbox.IsValid()) {
-                box.Add(sbox);
-            }
-        };
-        for (int i = 0; i < pcViewProviderRoot->getNumChildren(); ++i) {
-            auto node = pcViewProviderRoot->getChild(i);
-            // objectGroup itself has no view provider; measuring it with the
-            // float32 action would re-add the collapsed sub-ULP box on top of
-            // the per-view-provider boxes computed below.
-            if (node == objectGroup) {
-                continue;
-            }
-            addNodeBBox(node);
-        }
-        // Physical object view providers are grouped below objectGroup (see
-        // addViewProvider()), which is not itself a view provider. Without
-        // descending into it the whole group would be measured by the
-        // float32 coin action, which collapses geometry smaller than the
-        // float32 ULP of the absolute coordinates (64 mm at 1e9 mm).
-        if (objectGroup) {
-            for (int i = 0; i < objectGroup->getNumChildren(); ++i) {
-                addNodeBBox(objectGroup->getChild(i));
-            }
-        }
+    if (guiDocument) {
+        // objectGroup itself has no view provider; measuring it with the float32
+        // action would re-add the collapsed sub-ULP box on top of the per-view-
+        // provider boxes that collectBoundingBox() computes for its children.
+        collectBoundingBox(pcViewProviderRoot, box, objectGroup);
+        collectBoundingBox(objectGroup, box);
     }
     else {
         action.apply(pcViewProviderRoot);
@@ -4641,54 +4677,29 @@ bool View3DInventorViewer::getObjectBoundBox(Base::BoundBox3d& box) const
     // float32 SoGetBoundingBoxAction collapses geometry smaller than the
     // float32 ULP of the absolute coordinates (64 mm at 1e9 mm), which used
     // to hand the navigation constraints a zero-radius bounding sphere.
+    // Navigation derives its near/far planes from this box on every rotation,
+    // so a single unusable box (an empty visible sketch reports +/-DBL_MAX)
+    // must not end up here: it would push the near plane past the model and
+    // slice the geometry away while orbiting.
     Base::BoundBox3d result;
+
+    if (guiDocument && collectBoundingBox(objectGroup, result)) {
+        box = result;
+        return true;
+    }
 
     SoGetBoundingBoxAction action(this->getSoRenderManager()->getViewportRegion());
     SoSkipBoundingBoxElement::set(action.getState(), SoSkipBoundingGroup::EXCLUDE_BBOX);
-
-    if (guiDocument && ViewParams::instance()->getUseTightBoundingBox()) {
-        // Tight path (same as getSceneBoundBox()): resolve each node to its
-        // view provider so the double-precision ViewProvider::getBoundingBox()
-        // is used where available. Non-view-provider nodes fall through to
-        // the float32 coin action.
-        for (int i = 0; i < objectGroup->getNumChildren(); ++i) {
-            SoNode* node = objectGroup->getChild(i);
-            auto vp = guiDocument->getViewProvider(node);
-            if (!vp) {
-                action.apply(node);
-                auto bbox = action.getBoundingBox();
-                if (isValidBBox(bbox)) {
-                    float minx, miny, minz, maxx, maxy, maxz;
-                    bbox.getBounds(minx, miny, minz, maxx, maxy, maxz);
-                    result.Add(Base::BoundBox3d(minx, miny, minz, maxx, maxy, maxz));
-                }
-                continue;
-            }
-            if (!vp->isVisible()) {
-                continue;
-            }
-            auto sbox = vp->getBoundingBox(nullptr, nullptr, true, this);
-            if (sbox.IsValid()) {
-                result.Add(sbox);
-            }
-        }
-    }
-    else {
-        action.apply(objectGroup);
-        auto bbox = action.getBoundingBox();
-        if (isValidBBox(bbox)) {
-            float minx, miny, minz, maxx, maxy, maxz;
-            bbox.getBounds(minx, miny, minz, maxx, maxy, maxz);
-            result = Base::BoundBox3d(minx, miny, minz, maxx, maxy, maxz);
-        }
-    }
-
-    if (!result.IsValid()) {
+    action.apply(objectGroup);
+    auto bbox = action.getBoundingBox();
+    if (!isValidBBox(bbox)) {
         return false;
     }
 
-    box = result;
-    return true;
+    float minx, miny, minz, maxx, maxy, maxz;
+    bbox.getBounds(minx, miny, minz, maxx, maxy, maxz);
+    box = Base::BoundBox3d(minx, miny, minz, maxx, maxy, maxz);
+    return box.IsValid();
 }
 
 void View3DInventorViewer::animatedViewAll(const SbBox3d& box, int steps, int ms)
@@ -4941,10 +4952,39 @@ void View3DInventorViewer::viewObjects(const std::vector<App::SubObjectT>& objs,
             continue;
         }
 
-        bbox.Add(vp->getBoundingBox(objT.getSubName().c_str()));
+        // An empty sketch reports +/-DBL_MAX; feeding that into a fit makes the
+        // camera infinite and blanks the view, so skip unusable boxes here too.
+        Base::BoundBox3d sbox = vp->getBoundingBox(objT.getSubName().c_str());
+        if (!isSaneBoundingBox(sbox)) {
+            // A container view provider -- a PartDesign body, for instance --
+            // reports no usable box of its own (+/-DBL_MAX), so frame what it
+            // owns instead of doing nothing.  Only sane boxes are taken, an empty
+            // child sketch must not blow the fit up again.
+            // The unusable box must be discarded first: adding a sane box to
+            // +/-DBL_MAX keeps the sentinel values alive.
+            Base::BoundBox3d owned;
+            if (auto* docObj = vp->getObject()) {
+                for (auto* link : docObj->getOutList()) {
+                    auto* child = Base::freecad_cast<ViewProviderDocumentObject*>(
+                        guiDocument->getViewProvider(link)
+                    );
+                    if (!child || !child->isVisible()) {
+                        continue;
+                    }
+                    Base::BoundBox3d childBox = child->getBoundingBox("");
+                    if (isSaneBoundingBox(childBox)) {
+                        owned.Add(childBox);
+                    }
+                }
+            }
+            sbox = owned;
+        }
+        if (isSaneBoundingBox(sbox)) {
+            bbox.Add(sbox);
+        }
     }
 
-    if (bbox.IsValid()) {
+    if (isSaneBoundingBox(bbox)) {
         // Double precision: a float32 box would collapse sub-ULP geometry
         // (the float32 ULP is 64 mm at 1e9 mm coordinates).
         SbBox3d box(SbVec3d(bbox.MinX, bbox.MinY, bbox.MinZ),
@@ -5231,6 +5271,13 @@ void View3DInventorViewer::viewBoundBox(const SbBox3d& box)
         box.getBounds(minx, miny, minz, maxx, maxy, maxz);
         if (!(std::isfinite(minx) && std::isfinite(miny) && std::isfinite(minz)
               && std::isfinite(maxx) && std::isfinite(maxy) && std::isfinite(maxz))) {
+            return;
+        }
+        // Guard against sentinel boxes (±DBL_MAX for an empty sketch, ±1e100 for
+        // datum geometry): they are finite, but fitting them blanks the view.
+        constexpr double limit = 1.0e15;  // far beyond any real model (in mm)
+        if (std::fabs(minx) > limit || std::fabs(maxx) > limit || std::fabs(miny) > limit
+            || std::fabs(maxy) > limit || std::fabs(minz) > limit || std::fabs(maxz) > limit) {
             return;
         }
         if (maxx <= minx && maxy <= miny && maxz <= minz) {

@@ -388,6 +388,19 @@ bool Gui::isValidBBox(const SbBox3f& bbox)
     if (maxPt[0] < minPt[0]) {
         return false;
     }
-    return !std::isnan(maxPt[0]) && !std::isnan(maxPt[1]) && !std::isnan(maxPt[2])
-        && !std::isnan(minPt[0]) && !std::isnan(minPt[1]) && !std::isnan(minPt[2]);
+    if (std::isnan(maxPt[0]) || std::isnan(maxPt[1]) || std::isnan(maxPt[2])
+        || std::isnan(minPt[0]) || std::isnan(minPt[1]) || std::isnan(minPt[2])) {
+        return false;
+    }
+    // Reject sentinels such as the +/-DBL_MAX box of a sketch without geometry:
+    // they are finite after the float conversion only when they overflow to
+    // infinity, and any fit computed from them ends up with an infinite camera.
+    constexpr float limit = 1.0e15f;  // far beyond any real model (in mm)
+    for (int i = 0; i < 3; ++i) {
+        if (!std::isfinite(maxPt[i]) || !std::isfinite(minPt[i]) || std::fabs(maxPt[i]) > limit
+            || std::fabs(minPt[i]) > limit) {
+            return false;
+        }
+    }
+    return true;
 }
